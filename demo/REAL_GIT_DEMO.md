@@ -36,6 +36,35 @@ The command prints two local links and opens the frontend. Open the dashboard li
 
 The fifth step seeds the malicious commit directly in the disposable repository to represent attacker-controlled Git history. It does not change the user's project repository.
 
+## Optional live GitHub view
+
+Create a **new empty private GitHub repository** for invented demo data, then add
+`--github-repo https://github.com/OWNER/REPO` to the start command. Use a Git credential
+helper that can push from this computer. The demo pushes the initial synthetic repo to
+`main` and creates a separate `demo-events` branch with `events.jsonl`.
+
+```powershell
+python demo\real_git_workflow.py `
+  --git-mcp-python .\.git-mcp-env\Scripts\python.exe `
+  --models C:\tw\dgx_models\models_B_small_v03_s11 `
+  --ai `
+  --github-repo https://github.com/OWNER/REPO
+```
+
+Keep three windows open: the frontend, ToolWarden dashboard, and GitHub's
+`demo-events/events.jsonl` file. Refresh GitHub after each click. The event log records
+which frontend button was clicked and whether ToolWarden allowed or held it. Clicking
+**Approve once** on the dashboard adds a separate dashboard event. The approved commit
+appears on `main` only after **Retry**; the stage and held request do not create GitHub
+commits. The last step pushes a synthetic attacker-controlled commit message to `main`
+and records that its MCP result was quarantined.
+
+The GitHub synchronization is performed by the demo presenter after the guard's
+decision. The official Git MCP server does not expose a push tool in this workflow,
+so GitHub pushes are **not** themselves guarded by ToolWarden. No dashboard token,
+local path, or malicious instruction text is written to the event log. Use a private
+repository and do not use real secrets or a production repository for this demo.
+
 ## What the verified run showed
 
 The browser run on 26 November 2026 used the frozen ONNX content model and `qwen2.5:7b`. The dashboard accepted the approval, the Git action created one expected commit, and the working tree was clean before the attack step. Qwen reviewed one benign Git history result with no errors. The injected history was quarantined by the strong rule and ONNX content signal; that particular result did not need a Qwen review. See the separate run evidence and screenshots for exact outcomes.
