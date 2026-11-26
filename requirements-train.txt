@@ -1,0 +1,11 @@
+# Research machines only (campus GPU): fine-tuning and export. Install torch for your CUDA first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+transformers>=4.44
+datasets
+accelerate
+onnx
+onnxruntime>=1.17
+scikit-learn>=1.4
+scipy
+sentencepiece
+protobuf

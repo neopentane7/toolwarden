@@ -1,0 +1,3 @@
+# Extra packages for the research pipeline (data generation, baselines). Not needed to run the guard.
+scikit-learn>=1.4
+numpy>=1.26

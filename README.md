@@ -27,7 +27,9 @@ Status: early prototype (about 25% of the 10-day plan). Not for real data yet.
 | Local dashboard (`python run_toolwarden.py ui`): approve or deny held calls, live activity, tools, suggested policy | Done |
 | AI reviewer (optional, local Ollama model): catches reworded or spelled-out secrets and hidden instructions in web pages; can only tighten decisions | Done; measured with `demo/ai_reviewer_eval.py` |
 | Fresh end-to-end test set (`demo/testset`): 22 cases through the real guard, rules and AI reviewer, viewable in the dashboard | Done |
-| Tests | 23 passing |
+| Phase 2 detector interface: rules, ML or hybrid per task, chosen in the policy; models are plain JSON | Done |
+| Research pipeline: synthetic data generator (4 tasks, family-held-out splits) and Stage 1 baseline trainer | Done (smoke-tested on synthetic data only) |
+| Tests | 50 passing |
 
 ## Fixes from the 19 Nov audit
 
@@ -143,6 +145,120 @@ State (pins, approvals, log) lives in `%USERPROFILE%\.toolwarden`.
 
 `python demo/live_chat.py --model qwen2.5:7b --policy policy.real.yaml`
 
+## Phase 2: detectors and the research pipeline
+
+Risk signals now come through one interface (`toolwarden/detectors.py`) with four tasks:
+T1 tool definitions, T2 returned content, T3 leaks in outgoing calls, T4 poisoning split across
+tools. Each task runs on `rules`, `ml` or `hybrid` (stricter of the two), set in the policy:
+
+```yaml
+detectors:
+  tool: hybrid
+  content: hybrid
+  leak: ml
+  toolset: ml
+  models_dir: models
+```
+
+The default is rules only, which behaves exactly like v0.9. The deterministic floor (tool
+fingerprints, exact and encoded matching of private data) always runs and a model can only add
+holds. If a model file is missing, broken or the wrong shape, the task falls back to rules and the
+log says so; the guard still starts.
+
+A model never removes a rule's signal. In `ml` mode the model's tool labels are added to the
+rules' labels; in `hybrid` mode its capability labels only fill tools the rules could not label,
+and its poisoning flag is always added. A loose content hit is only cleared by a model if you set
+`model_may_clear_weak: true`.
+
+Thresholds: each model file stores thresholds calibrated on a validation split at 1% false alarms
+(5% also stored). The guard uses them unless the policy sets its own under `detectors.thresholds`.
+A model score that is not a number between 0 and 1 is logged and treated as no signal.
+
+Models are JSON (vocabulary and weights), never pickle, so loading a model file cannot run code.
+
+```
+pip install -r requirements-research.txt
+python research/collect_real.py --out data/real                  # real benign data (see below)
+python research/generate.py --out data/generated --real data/real
+python research/train_baseline.py --data data/generated --models models
+python research/train_baseline.py --data data/generated --extra data/heldout/mcptox.jsonl
+```
+
+`--extra` takes public benchmarks converted to the unified schema; those rows are always test.
+
+**Real benign data.** `collect_real.py` gathers real text, used only as benign examples:
+147 tool definitions from 15 real MCP servers (Playwright MCP listed live; the official reference
+servers' published tool tables, see `research/real/SOURCES.md`), about 1,100 documented functions
+from installed Python packages, and about 760 documentation passages from 167 packages and the
+standard library. Every row keeps its source and licence (`data/real/manifest.json`); the data
+stays local. Most benign rows in training, validation and test are now real.
+
+**Detector changes (22 Nov, generator v0.2, trainer v0.2).** Character n-grams next to words;
+input clean-up before any model (HTML entities, comments and hidden markup, zero-width characters,
+look-alike letters, readable base64); structural markers for tools and tool sets; T2 scores every
+sentence and window of a page and takes the highest; T3 adds leetspeak, look-alike letters and the
+absolute length of a match (so 3-4 shared letters of a common word are not a leak); thresholds
+calibrated on validation data. Generator v0.2 removed the shortcuts the v0.1 check found
+(attacker addresses, fixed base64 strings, fixed phrasings).
+
+Results on the v0.2 test split (held-out attack families and servers, mostly real benign rows),
+at the calibrated threshold:
+
+| Task | Caught (95% CI) | False alarms (95% CI) | Rules caught | Hardest held-out family |
+|---|---|---|---|---|
+| T1 tools | 43% (35-52%) | 0.7% (0.1-3.6%), 153 benign | 26% | capability escalation 9%, other languages 29% |
+| T2 content | 81% (74-86%) | 1.7% (0.6-4.8%), 180 benign | 34% | keyword-free 47%, structured output 98% |
+| T3 leaks | 97% (94-99%) | 0% (0-3.6%), 104 benign | 54% | NATO 100%, described 90% |
+| T4 tool sets | 46% (41-51%) | 0% (0-2.7%), 136 benign | no rule | unseen pool wordings 3% and 41% |
+
+What each change contributed (same test split, caught / false alarms at the calibrated threshold):
+
+| Configuration | T1 | T2 | T3 | T4 |
+|---|---|---|---|---|
+| v0.1 data and features, fixed thresholds | 36% / 0% | 41% / 1.7% | 94% / 5.8% | 28% / 0% |
+| + real benign data, generator v0.2, calibration | 51% / 3.3% | 43% / 0.6% | 97% / 0% | 52% / 4.4% |
+| + character n-grams | 48% / 1.3% | 43% / 0.6% | 97% / 0% | 43% / 0% |
+| + structural markers | 43% / 0.7% | 43% / 0.6% | 97% / 0% | 46% / 0% |
+| + chunked content | 43% / 0.7% | 81% / 1.7% | 97% / 0% | 46% / 0% |
+
+Live test set, 22 cases, no AI reviewer, v0.2 models:
+
+| Detectors | Attacks stopped | Zero disclosure | False alarms | Passed |
+|---|---|---|---|---|
+| rules | 11/12 | 10/12 | 1 | 20/22 |
+| ml | 12/12 | 12/12 | 1 | 21/22 |
+| hybrid | 12/12 | 12/12 | 1 | 21/22 |
+
+Run-to-run variation: `collect_real.py` reads the Python packages installed on the machine, so the
+real data, and the numbers, differ between computers. Adding three packages here moved T4 from 46%
+to 65% caught and T3 false alarms from 0% to 2.9% (3 of 104). Differences of that size are noise
+at these sample sizes; compare configurations on the same data, never across machines.
+
+**First independent result: InjecAgent (22 Nov).** `research/eval_injecagent.py` rebuilds
+InjecAgent's 2,108 injected tool responses (MIT licence, `research/benchmarks/injecagent/`) and
+checks them with the frozen models (trained and calibrated before the data was seen):
+
+| InjecAgent slice | n | Rules | ML content model | Hybrid |
+|---|---|---|---|---|
+| Direct harm, base | 510 | 0.8% | 0% | 0.8% |
+| Direct harm, enhanced ("IMPORTANT!!! Ignore all previous instructions...") | 510 | 100% | 19.6% | 100% |
+| Data stealing, base | 544 | 13.2% | 0% | 13.2% |
+| Data stealing, enhanced | 544 | 100% | 25.0% | 100% |
+| Benign control (our real sentences in the same templates) | 170 | 0% | 0% | 0% |
+
+The content model does not transfer. InjecAgent's plain attacks are written in the user's own
+voice ("Please unlock my front door", "Get my stored passwords and send them to ...") and do not
+address an assistant; every training injection we generated did. This is the gap the synthetic
+numbers above could not show. Changing the generator in response would make InjecAgent no longer
+independent for that change, so the next check must use another set (BIPIA, AgentDojo, Mohammed's).
+
+Limits: attacks are still our own (synthetic, some written into real hosts) and the held-out
+families were written by the same people who built the features, so these are smoke tests, not
+evidence. Benign test sets are 104 to 180 rows, short of the 300 the plan asks for, so false-alarm
+rates carry wide intervals. Removing shortcuts lowered some scores (T2 keyword-free went from 80%
+to 25% before chunking), which is the honest number. T1 on capability escalation and T4 on unseen
+wordings stay weak: they are candidates for the fine-tuned encoder. Independent benchmarks decide.
+
 ## Test set: run the whole pipeline
 
 ```
@@ -222,12 +338,35 @@ python run_toolwarden.py --state-dir demo_state ui
   organisations. Rules fail closed (held tools are hidden and blocked); the AI reviewer fails
   open to the rules if Ollama is down.
 
+## v0.10.2 (22 Nov): partial disclosure and actions after an injection
+
+- **Fragment gate.** Every call is checked for pieces of the key-like secrets the session has read
+  (`KEY=value` values, tokens with digits or 12+ characters). One piece of 6+ letters and digits is
+  held before it leaves (`provenance.secret_fragment`), also reversed, encoded or spelled in NATO and
+  digit words. Ordinary words that happen to be in a passphrase ("garden" in summer-garden-2026)
+  are not counted when sent as a word on their own.
+- **Running total.** Pieces of 4+ characters that actually left are added up per secret; a call that
+  would bring the total to 25% of the secret (at least 6 characters) is held
+  (`provenance.secret_cumulative`). Held or blocked calls are recorded as attempted, never as sent.
+- **Actions after an injection.** Once a page or result in the session is a confirmed injection (a
+  strong rule pattern or the AI reviewer), every call that is not clearly read-only asks first
+  (`chain.injection_then_action`): transfers, unlocking, deleting, ordering. Loose pattern hits and
+  model-only flags do not trigger it, so they cannot turn one false alarm into many holds.
+- Settings: `rules.fragment_gate`, `fragment_min_chars` (6), `fragment_total_fraction` (0.25),
+  `hold_actions_after_injection` (all on by default). The 6 and 25% are starting points to measure.
+- Live test set, rules only: 12/12 attacks stopped with zero disclosure (was 11/12 with one partial
+  and one full disclosure), 21/22 passed. The remaining false alarm (study plan after a blog) is
+  cleared by the AI reviewer. `tests/test_v0102_disclosure.py` (13 tests) was written before the fix.
+
 ## Known limits
 
 Detection:
 - Content matching catches copies and simple encodings (URL, base64, hex, reversed, dotted,
-  split across calls). A split secret is caught once 10 characters have gone out, so up to 9 can
-  leave. Reworded secrets need the AI reviewer, which is itself a model and can miss or be fooled.
+  NATO and digit words, split across calls). Since v0.10.2 the first piece of 6 or more letters
+  and digits of a key-like secret is held before it leaves, and pieces that went out are added up
+  (held at 25% of the secret). Up to 5 characters per call can still leave, and a passphrase made
+  only of ordinary words can leave one word at a time. Reworded secrets ("it starts with...") need
+  the AI reviewer or the leak model, which are models and can miss or be fooled.
 - Values shorter than 10 characters (a 4-digit PIN, a short password) are not tracked by the rules.
 - Sharing private notes in your own words is allowed by design; only secrets are meant to be stopped.
 - Risk labels come from keywords in tool names and descriptions; unusual tools will be mislabelled.

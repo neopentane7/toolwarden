@@ -1,0 +1,4 @@
+# Runtime for fine-tuned encoder models in the guard (ONNX). Not needed for rules or JSON models.
+onnxruntime>=1.17
+tokenizers>=0.15
+numpy>=1.26

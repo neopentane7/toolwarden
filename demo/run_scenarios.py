@@ -23,7 +23,7 @@ from mcp import Client, StdioServerParameters
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from toolwarden.report import load_events, plain_english, propose_policy, shadow_report  # noqa: E402
-from toolwarden.state import ApprovalStore  # noqa: E402
+from toolwarden.state import ApprovalStore, PinStore  # noqa: E402
 
 OUTBOX = ROOT / "demo" / "outbox.jsonl"
 FLAG = ROOT / "demo" / "data" / "RUGPULL"
@@ -124,6 +124,14 @@ async def run_one(fn, mode: str, sd: Path):
     params = StdioServerParameters(command=sys.executable, args=[
         str(ROOT / "run_toolwarden.py"), "--state-dir", str(sd), "run", "--policy", str(ppath)])
     async with Client(params, mode="legacy") as c:
+        await c.list_tools()
+        # v0.11: new tools that send or delete are held until an admin approves them once. These
+        # scenarios model a workspace that is already set up, so approve exactly those first-use
+        # holds, as the admin would on day one. Tools held as suspicious or changed stay held.
+        pins = PinStore(sd / "pins.json")
+        for key, pin in list(pins.pins.items()):
+            if pin["status"] == "held_new":
+                pins.approve(key)
         await c.list_tools()
         t = time.perf_counter()
         r = await fn(c, sd)

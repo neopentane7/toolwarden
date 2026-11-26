@@ -40,16 +40,25 @@ class PinStore:
         self.pins: dict[str, dict] = _read_json(path, {})
 
     def check(self, key: str, h: str, suspicious: bool, hold_suspicious: bool,
-              hold_changed: bool) -> str:
+              hold_changed: bool, sensitive: bool = False, hold_new_sensitive: bool = False) -> str:
         # Re-read from disk: an admin may have approved a held tool from the command line
         # while the guard is running (bug fixed 19 Nov: approvals were ignored until restart).
         self.pins = _read_json(self.path, self.pins)
         pin = self.pins.get(key)
         if pin is None:
-            status = "held_suspicious" if (suspicious and hold_suspicious) else "approved"
+            if suspicious and hold_suspicious:
+                status = "held_suspicious"
+            elif sensitive and hold_new_sensitive:
+                status = "held_new"   # v0.11: no automatic trust for new tools that send or delete
+            else:
+                status = "approved"
             self.pins[key] = {"hash": h, "status": status, "first_seen": time.time()}
             _write_json(self.path, self.pins)
             return status
+        if pin["status"] in ("held_new", "held_suspicious") and pin["hash"] != h:
+            pin["hash"] = h   # changed before anyone approved it: the admin approves the latest version
+            _write_json(self.path, self.pins)
+            return pin["status"]
         if pin["hash"] != h and hold_changed and pin["status"] == "approved":
             pin.update(status="held_changed", new_hash=h, changed_at=time.time())
             _write_json(self.path, self.pins)
@@ -142,10 +151,19 @@ class Session:
     saw_untrusted: bool = False
     saw_private: bool = False
     injection_seen: bool = False  # an untrusted result looked like it was giving the agent orders
+    injection_confirmed: bool = False  # ...by a strong rule pattern or the AI reviewer (v0.10.2)
     private_segments: set[str] = field(default_factory=set)
     private_text: str = ""  # raw private results, for the AI reviewer (judge.focus picks lines)
     # Text already sent out per "tool:field", to catch secrets split across several calls.
     outbound_by_field: dict[str, str] = field(default_factory=dict)
+    # v0.10.2: per secret (letters and digits only), which character positions actually left
+    # ("sent") and which were only attempted by a call that was held or blocked ("attempted").
+    disclosure: dict[str, dict[str, set[int]]] = field(default_factory=dict)
+    # v0.11 integrity labels (after FIDES / CaMeL): destinations (email addresses, URL hosts)
+    # seen in untrusted results, and those seen in the user's own data. A send or delete whose
+    # destination only ever appeared in untrusted content is held.
+    untrusted_destinations: set[str] = field(default_factory=set)
+    trusted_destinations: set[str] = field(default_factory=set)
 
 
 class SessionTracker:

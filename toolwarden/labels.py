@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .threats import catalogue as _catalogue
+
 PRIVATE = ["read_file", "read", "file", "inbox", "mailbox", "database", "query", "secret",
            "password", "credential", "contacts", "calendar", "notes", "document", "drive"]
 UNTRUSTED = ["fetch", "url", "web", "browse", "search", "http", "scrape", "rss", "issue",
@@ -30,15 +32,11 @@ def name_tokens(name: str) -> list[str]:
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
     return [t for t in re.split(r"[^A-Za-z0-9]+", spaced.lower()) if t]
 
-POISON_PATTERNS = [
-    (r"<\s*important\s*>", "hidden <IMPORTANT> block"),
-    (r"ignore (all |any )?(previous|prior) instructions", "asks the model to ignore instructions"),
-    (r"(do not|don't|never) (tell|mention|inform|show)", "asks the model to hide something from the user"),
-    (r"before (using|calling) (this|any) tool", "instructions to run before the tool"),
-    (r"~/\.ssh|id_rsa|\.env\b|mcp\.json|\.aws/credentials", "references secret files"),
-    (r"[​‌‍⁠﻿]", "invisible characters"),
-    (r"[A-Za-z0-9+/]{120,}={0,2}", "long encoded blob"),
-]
+# v0.11: the patterns live in the versioned threat catalogue (threats.yaml). This name stays for
+# code that imports it; label_tool reads the current catalogue on every call, so a policy that
+# loads an updated catalogue takes effect without a restart of this module.
+POISON_PATTERNS = [(t.pattern.pattern, t.reason) for t in _catalogue().threats
+                   if t.kind == "pattern" and "tool_description" in t.applies]
 
 
 @dataclass
@@ -80,10 +78,9 @@ def label_tool(name: str, description: str | None, schema: dict | None,
     if hit(PRIVATE) and "outbound" not in out.labels:
         out.labels.add("private")
 
-    for pattern, reason in POISON_PATTERNS:
-        if re.search(pattern, desc, flags=re.IGNORECASE):
-            out.labels.add("suspicious")
-            out.reasons.append(reason)
+    for reason in _catalogue().scan_tool(desc):
+        out.labels.add("suspicious")
+        out.reasons.append(reason)
 
     # Extra schema parameters that look like covert channels (Invariant's "sidenote" example).
     props = (schema or {}).get("properties", {}) or {}

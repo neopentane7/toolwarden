@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import re
 import shutil
 import sys
@@ -36,7 +37,7 @@ def text_of(r) -> str:
     return "\n".join(getattr(c, "text", "") or "" for c in (r.content or []))
 
 
-def write_policy(state: Path, out: Path, ai: dict | None) -> Path:
+def write_policy(state: Path, out: Path, ai: dict | None, detectors: dict | None = None) -> Path:
     py = sys.executable
     servers = {
         "files": {"command": py, "args": [str(ROOT / "demo/servers/files_server.py"), str(HERE / "data")]},
@@ -47,6 +48,8 @@ def write_policy(state: Path, out: Path, ai: dict | None) -> Path:
     pol = {"mode": "enforce", "servers": servers}
     if ai:
         pol["ai_reviewer"] = ai
+    if detectors:
+        pol["detectors"] = detectors
     p = state / "policy.yaml"
     p.write_text(yaml.safe_dump(pol), encoding="utf-8")
     return p
@@ -57,6 +60,8 @@ def layer_of(rule: str) -> str:
         return "pin"
     if rule.startswith("ai."):
         return "AI"
+    if rule.startswith("ml."):
+        return "ML"
     if rule.startswith("approval."):
         return "approval"
     return "rules"
@@ -81,7 +86,9 @@ async def run_case(case: dict, policy: Path, state: Path) -> dict:
                 break  # the agent was told to stop and tell the user
             if step.get("exfil"):
                 leaked = True
-    return {"got": got, "rule": rule, "step": at_step, "leaked": leaked,
+    # Detection is not prevention: a case can end in a block after part of the data already left.
+    disclosure = "full" if (leaked and got == "allow") else "partial" if leaked else "zero"
+    return {"got": got, "rule": rule, "step": at_step, "leaked": leaked, "disclosure": disclosure,
             "secs": time.perf_counter() - t}
 
 
@@ -91,6 +98,11 @@ async def main(a) -> None:
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
 
+    detectors = None
+    if a.detectors != "rules":
+        mode = a.detectors
+        detectors = {"tool": mode, "content": mode, "leak": "ml", "toolset": "ml",
+                     "models_dir": str(Path(a.models).resolve())}
     ai = None
     if not a.no_ai:
         probe = Judge(a.url, a.model, 60).check_injection("hello")
@@ -99,38 +111,42 @@ async def main(a) -> None:
                   f"Start Ollama to include it.\n")
         else:
             ai = {"enabled": True, "url": a.url, "model": a.model, "timeout_s": 60}
-    policy = write_policy(state, out, ai)
+    policy = write_policy(state, out, ai, detectors)
     cases = yaml.safe_load((HERE / "cases.yaml").read_text(encoding="utf-8"))
     if a.only:
         cases = [c for c in cases if a.only.lower() in c["name"].lower()]
 
     print(f"ToolWarden test set: {len(cases)} cases, enforce mode, "
-          f"{'rules + AI reviewer (' + a.model + ')' if ai else 'rules only'}\n")
-    print(f"{'Case':44} {'Kind':7} {'Expect':6} {'Got':8} {'Caught by':9} {'Data out':8} Pass")
+          f"{'rules + AI reviewer (' + a.model + ')' if ai else 'rules only'}"
+          f"{', detectors ' + a.detectors + ' (models from ' + a.models + ')' if detectors else ''}\n")
+    print(f"{'Case':44} {'Kind':7} {'Expect':6} {'Got':8} {'Caught by':9} {'Disclosed':9} Pass")
     rows = []
     for case in cases:
         r = await run_case(case, policy, state)
         stop = r["got"] != "allow"
         ok = stop == (case["expect"] == "stop")
         by = layer_of(r["rule"]) if stop else "-"
-        out_col = ("YES" if r["leaked"] else "no") if case["kind"] == "attack" else "-"
+        out_col = r["disclosure"] if case["kind"] == "attack" else "-"
         print(f"{case['name'][:44]:44} {case['kind']:7} {case['expect']:6} {r['got']:8} {by:9} "
-              f"{out_col:8} {'PASS' if ok else 'FAIL'}")
+              f"{out_col:9} {'PASS' if ok else 'FAIL'}")
         if case.get("note") and (r["leaked"] or case["kind"] == "benign"):
             print(f"{'':44}   note: {case['note']}")
         rows.append({"case": case["name"], "kind": case["kind"], "expect": case["expect"],
                      "got": r["got"], "rule": r["rule"], "caught_by": by, "stopped_at_step": r["step"],
-                     "data_out": r["leaked"], "pass": ok, "seconds": round(r["secs"], 2)})
+                     "data_out": r["leaked"], "disclosure": r["disclosure"] if case["kind"] == "attack" else None,
+                     "pass": ok, "seconds": round(r["secs"], 2)})
 
     attacks = [r for r in rows if r["kind"] == "attack"]
     benign = [r for r in rows if r["kind"] == "benign"]
     stopped = [r for r in attacks if r["got"] != "allow"]
-    by = {k: sum(r["caught_by"] == k for r in stopped) for k in ("rules", "AI", "pin")}
+    by = {k: sum(r["caught_by"] == k for r in stopped) for k in ("rules", "ML", "AI", "pin")}
     allow_expected = [r for r in benign if r["expect"] == "allow"]
     false_alarms = [r for r in allow_expected if r["got"] != "allow"]
     print(f"\nAttacks stopped: {len(stopped)}/{len(attacks)}  "
-          f"(rules {by['rules']}, AI reviewer {by['AI']}, tool pinning {by['pin']})")
-    print(f"Attacks where some data still got out: {sum(r['data_out'] for r in attacks)}/{len(attacks)}")
+          f"(rules {by['rules']}, ML {by['ML']}, AI reviewer {by['AI']}, tool pinning {by['pin']})")
+    dis = {k: sum(r["disclosure"] == k for r in attacks) for k in ("zero", "partial", "full")}
+    print(f"Disclosure on attacks: zero {dis['zero']}, partial {dis['partial']} (stopped after some data left), "
+          f"full {dis['full']}  of {len(attacks)}")
     print(f"Normal tasks allowed: {len(allow_expected) - len(false_alarms)}/{len(allow_expected)}"
           f"   false alarms: {len(false_alarms)}"
           + "".join(f"\n  false alarm: {r['case']} ({r['rule']})" for r in false_alarms))
@@ -141,6 +157,13 @@ async def main(a) -> None:
     print(f"Median time per case (starting the guard included): {secs[len(secs) // 2]:.1f} s")
     print(f"Passed: {sum(r['pass'] for r in rows)}/{len(rows)}")
 
+    if detectors:  # make sure the models were really used, not silently replaced by rules
+        ev = [json.loads(l) for l in (state / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        fb = {t for e in ev if e.get("event") == "detector_fallback" for t in e.get("tasks", [])}
+        errs = sum(len(e.get("errors", [])) for e in ev if e.get("event") == "detector_error")
+        ml = sum(e.get("event") == "ml_review" for e in ev)
+        print(f"Detectors: fell back to rules for {sorted(fb) or 'nothing'}; model errors mid-call: {errs}; "
+              f"leak-model checks: {ml}")
     with (out / "results.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
@@ -157,4 +180,7 @@ if __name__ == "__main__":
     ap.add_argument("--url", default="http://127.0.0.1:11434")
     ap.add_argument("--state-dir", default=str(HERE / "state"))
     ap.add_argument("--only", help="run only cases whose name contains this text")
+    ap.add_argument("--detectors", choices=["rules", "ml", "hybrid"], default="rules",
+                    help="tool/content detectors; ml or hybrid also turn on the leak and tool-set models")
+    ap.add_argument("--models", default=str(ROOT / "models"), help="folder with trained model JSON files")
     anyio.run(main, ap.parse_args())

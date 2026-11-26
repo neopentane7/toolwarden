@@ -16,7 +16,8 @@ def load_events(path: Path) -> list[dict]:
 def shadow_report(events: list[dict]) -> str:
     calls = [e for e in events if e.get("event") == "call"]
     tools = {e["tool"]: e for e in events if e.get("event") == "tool_seen"}
-    flagged = [e for e in calls if e["decision"] in ("would_block", "block", "approval_requested")]
+    flagged = [e for e in calls if e["decision"] in ("would_block", "block", "approval_requested",
+                                                      "quarantined", "would_quarantine")]
     by_rule = Counter(e.get("rule") for e in flagged)
     lines = ["# ToolWarden session report", "",
              f"- Tool calls observed: {len(calls)}",

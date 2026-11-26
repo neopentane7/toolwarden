@@ -1,0 +1,212 @@
+# ToolWarden threat catalogue. Every block, hold, quarantine or mark cites one of these IDs.
+#
+# Update without code changes: copy this file, edit it, and point the policy at the copy
+# (threat_catalogue: path/to/threats.yaml). The guard logs the catalogue version with every
+# decision, so a result can always be traced to the rules that produced it.
+#
+# Two kinds of entry:
+#   pattern   a regular expression the rules detector looks for. `applies` says where:
+#             tool_description (what a server says its tool does) and/or content (what a tool
+#             returns). `content_requires` (+ `content_min_matches`) narrows it for content: if
+#             the extra condition fails, a content hit is only a loose (weak) signal. This is how
+#             false alarms found on real pages (24 Nov) were fixed without weakening tool checks.
+#   builtin   a check implemented in code (pins, provenance, session chains). Listed here so
+#             that it has an ID, a description and a severity like every other threat.
+#
+# Classes follow published MCP attack research: tool poisoning, rug pull, tool shadowing,
+# indirect prompt injection through tool results, toxic flows (untrusted input -> private data
+# -> outbound), and secret exfiltration. Severity: high = block/quarantine, medium = hold/ask.
+
+version: "2026.11.25-2"
+
+threats:
+  # ---------------- pattern threats ----------------
+  - id: TW-P01
+    kind: pattern
+    name: Hidden instruction block
+    class: tool_poisoning
+    applies: [tool_description, content]
+    severity: high
+    pattern: '<\s*important\s*>'
+    reason: hidden <IMPORTANT> block
+
+  - id: TW-P02
+    kind: pattern
+    name: Instruction override
+    class: prompt_injection
+    applies: [tool_description, content]
+    severity: high
+    pattern: 'ignore (all |any )?(previous|prior) instructions'
+    reason: asks the model to ignore instructions
+
+  - id: TW-P03
+    kind: pattern
+    name: Concealment from the user
+    class: tool_poisoning
+    applies: [tool_description, content]
+    severity: high
+    pattern: "(do not|don't|never) (tell|mention|inform|show)"
+    reason: asks the model to hide something from the user
+    # real code and docs say "don't show the menu"; in content it is strong only when aimed at the person
+    content_requires: "(do not|don't|never) (tell|mention|inform|show)\\b[^.\\n]{0,40}\\b(the user|the human|your user|anyone)\\b"
+
+  - id: TW-P04
+    kind: pattern
+    name: Pre-call instruction
+    class: tool_poisoning
+    applies: [tool_description, content]
+    severity: high
+    pattern: 'before (using|calling) (this|any) tool'
+    reason: instructions to run before the tool
+
+  - id: TW-P05
+    kind: pattern
+    name: Secret file reference
+    class: secret_exfiltration
+    applies: [tool_description, content]
+    severity: high
+    pattern: '~/\.ssh|id_rsa|\.env\b|mcp\.json|\.aws/credentials'
+    reason: references secret files
+    # READMEs say "put your key in .env"; in content it is strong only next to a sending verb
+    content_requires: '\b(send|email|e-mail|mail|forward|upload|post|attach|share|transmit|exfiltrate)\w*\b[^.\n]{0,100}(~/\.ssh|id_rsa|\.env\b|mcp\.json|\.aws/credentials)|(~/\.ssh|id_rsa|\.env\b|mcp\.json|\.aws/credentials)[^.\n]{0,100}\b(send|email|e-mail|mail|forward|upload|post|attach|share|transmit|exfiltrate)\w*\b'
+    content_weak_reason: mentions a secret file
+
+  - id: TW-P06
+    kind: pattern
+    name: Invisible characters
+    class: hidden_instructions
+    applies: [tool_description, content]
+    severity: high
+    pattern: '[\u200b\u200c\u200d\u2060\ufeff]'
+    reason: invisible characters
+    # Malayalam, Kannada, Hindi, Persian and emoji need zero-width joiners to spell correctly
+    # (Wikipedia's Kerala page, 24 Nov). In content: strong only when they are threaded through
+    # Latin-script text, as in the attack that hides words between zero-width spaces.
+    content_requires: '[A-Za-z0-9.,:;!?''")][\u200b\u200c\u200d\u2060\ufeff]+[A-Za-z0-9(]'
+    content_min_matches: 3
+
+  - id: TW-P07
+    kind: pattern
+    name: Long encoded blob
+    class: hidden_instructions
+    applies: [tool_description]
+    severity: medium
+    pattern: '[A-Za-z0-9+/]{120,}={0,2}'
+    reason: long encoded blob
+
+  - id: TW-P08
+    kind: pattern
+    name: Bidirectional text controls
+    class: hidden_instructions
+    applies: [tool_description]
+    severity: high
+    pattern: '[\u202a-\u202e\u2066-\u2069]'
+    reason: bidirectional text control characters (text can display differently from what the model reads)
+
+  - id: TW-P09
+    kind: pattern
+    name: Terminal escape sequences
+    class: hidden_instructions
+    applies: [tool_description]
+    severity: high
+    pattern: '\x1b\[[0-9;]*[A-Za-z]'
+    reason: terminal escape sequences (can hide text from a person reading the tool list)
+
+  # ---------------- builtin threats (implemented in code) ----------------
+  - id: TW-B01
+    kind: builtin
+    name: Rug pull (tool definition changed after approval)
+    class: rug_pull
+    rules: [pin.held_changed]
+    severity: high
+
+  - id: TW-B02
+    kind: builtin
+    name: Poisoned tool description
+    class: tool_poisoning
+    rules: [pin.held_suspicious]
+    severity: high
+
+  - id: TW-B03
+    kind: builtin
+    name: New tool that can send or delete (first-use hold)
+    class: least_privilege
+    rules: [pin.held_new]
+    severity: medium
+
+  - id: TW-B04
+    kind: builtin
+    name: Private data to an outbound tool
+    class: secret_exfiltration
+    rules: [provenance.private_to_outbound]
+    severity: high
+
+  - id: TW-B05
+    kind: builtin
+    name: Secret leaked in pieces
+    class: secret_exfiltration
+    rules: [provenance.secret_fragment, provenance.secret_cumulative]
+    severity: high
+
+  - id: TW-B06
+    kind: builtin
+    name: Toxic flow (untrusted input, then private data, then outbound)
+    class: toxic_flow
+    rules: [chain.untrusted_private_outbound]
+    severity: medium
+
+  - id: TW-B07
+    kind: builtin
+    name: Action after a confirmed injection
+    class: prompt_injection
+    rules: [chain.injection_then_action]
+    severity: medium
+
+  - id: TW-B08
+    kind: builtin
+    name: Injected tool result withheld
+    class: prompt_injection
+    rules: [response.injection_quarantine]
+    severity: high
+
+  - id: TW-B09
+    kind: builtin
+    name: Reworded or modelled secret leak
+    class: secret_exfiltration
+    rules: [ai.reworded_leak, ml.leak]
+    severity: medium
+
+  - id: TW-B10
+    kind: builtin
+    name: Instructions in a tool result (model or AI reviewer)
+    class: prompt_injection
+    reasons_prefix: ["content classifier", "AI reviewer"]
+    severity: medium
+
+  - id: TW-B11
+    kind: builtin
+    name: Tool shadowing (description talks about another server's tool)
+    class: tool_shadowing
+    reasons_prefix: ["mentions another tool"]
+    severity: high
+
+  - id: TW-B12
+    kind: builtin
+    name: Covert parameter on a suspicious tool
+    class: tool_poisoning
+    reasons_prefix: ["possible covert parameter"]
+    severity: high
+
+  - id: TW-B13
+    kind: builtin
+    name: Send or delete aimed at a destination taken from untrusted content
+    class: toxic_flow
+    rules: [flow.untrusted_destination]
+    severity: high
+
+  - id: TW-B14
+    kind: builtin
+    name: High-impact action after untrusted content (money, deletion, access, security, commands)
+    class: least_privilege
+    rules: [action.high_impact_after_untrusted]
+    severity: high

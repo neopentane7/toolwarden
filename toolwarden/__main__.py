@@ -33,6 +33,10 @@ def main(argv: list[str] | None = None) -> None:
     ui.add_argument("--port", type=int, default=8770)
     ui.add_argument("--no-browser", action="store_true")
     sub.add_parser("propose", help="proposed least-privilege policy")
+    fl = sub.add_parser("flows", help="toxic-flow map: attack paths your connected tools make possible")
+    fl.add_argument("--json", action="store_true")
+    th = sub.add_parser("threats", help="list the threat catalogue (IDs every decision cites)")
+    th.add_argument("--catalogue", help="an updated catalogue file (default: the built-in one)")
     a = ap.parse_args(argv)
     sd: Path = a.state_dir
 
@@ -54,6 +58,19 @@ def main(argv: list[str] | None = None) -> None:
         run_ui(sd, a.port, not a.no_browser)
     elif a.cmd == "report":
         print(shadow_report(load_events(sd / "events.jsonl")))
+    elif a.cmd == "flows":
+        from .flows import from_events, render, toxic_flows
+        tools = from_events(load_events(sd / "events.jsonl"))
+        flows = toxic_flows(tools)
+        print(json.dumps(flows, indent=1, default=sorted) if a.json else render(flows, len(tools)))
+    elif a.cmd == "threats":
+        from .threats import Catalogue
+        cat = Catalogue(a.catalogue)
+        print(f"ToolWarden threat catalogue {cat.version}  ({cat.path})\n")
+        print(f"{'ID':8} {'severity':8} {'kind':8} {'where':28} name")
+        for t in cat.threats:
+            where = ", ".join(t.applies) if t.kind == "pattern" else ", ".join(t.rules or t.reasons_prefix)
+            print(f"{t.id:8} {t.severity:8} {t.kind:8} {where[:28]:28} {t.name}")
     elif a.cmd == "propose":
         prop = propose_policy(load_events(sd / "events.jsonl"))
         print(plain_english(prop))
