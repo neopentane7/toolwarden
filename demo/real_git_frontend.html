@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ToolWarden · Real Git MCP workflow</title>
+<style>
+  :root { color-scheme: light; font-family: Segoe UI, Arial, sans-serif; }
+  body { margin: 0; background: #f5f6f4; color: #17231f; }
+  main { max-width: 960px; margin: 0 auto; padding: 44px 28px 80px; }
+  h1 { font-size: 38px; letter-spacing: -.04em; margin: 6px 0 12px; }
+  .eyebrow { font-size: 12px; font-weight: 700; letter-spacing: .13em; color: #3b735c; text-transform: uppercase; }
+  .intro { max-width: 720px; line-height: 1.55; color: #4b5952; font-size: 18px; }
+  .flow { margin: 32px 0; padding: 20px 24px; border-left: 4px solid #3b735c; background: #e8eee9; line-height: 1.6; }
+  .flow b { white-space: nowrap; }
+  .steps { display: grid; gap: 12px; }
+  .step { display: grid; grid-template-columns: 48px 1fr auto; align-items: center; gap: 18px; padding: 18px 20px; background: white; border: 1px solid #dbe2dd; border-radius: 10px; }
+  .num { font-size: 28px; color: #3b735c; font-weight: 700; }
+  .step h2 { font-size: 19px; margin: 0 0 3px; }
+  .step p { margin: 0; color: #647068; font-size: 14px; }
+  button, .dashboard { border: 0; border-radius: 6px; padding: 11px 17px; font: inherit; font-weight: 700; cursor: pointer; background: #174d37; color: white; text-decoration: none; }
+  button:disabled { background: #b8c3bc; cursor: not-allowed; }
+  .dashboard { display: inline-block; margin-top: 24px; background: #193751; }
+  #result { white-space: pre-wrap; overflow-wrap: anywhere; background: #142821; color: #e7f6e9; padding: 24px; border-radius: 10px; line-height: 1.45; min-height: 105px; margin-top: 26px; }
+  .note { color: #5d6961; font-size: 14px; margin-top: 18px; }
+  @media (max-width: 650px) { .step { grid-template-columns: 32px 1fr; } .step button { grid-column: 2; justify-self: start; } h1 { font-size: 30px; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">ToolWarden live demo</div>
+  <h1>A real Git MCP workflow</h1>
+  <p class="intro">The work happens in a disposable local repository. The frontend sends each action through ToolWarden to the official Git MCP server. The separate dashboard records the decisions and handles approval.</p>
+  <div class="flow"><b>Frontend</b> → <b>ToolWarden MCP proxy</b> → <b>Git MCP server</b> → <b>local repository</b><br><b>ToolWarden</b> → <b>dashboard</b> for the audit trail and one exact approval.</div>
+  <div class="steps">
+    <div class="step"><div class="num">1</div><div><h2>Inspect</h2><p>Read repository status and history through Git MCP.</p></div><button data-action="inspect">Run</button></div>
+    <div class="step"><div class="num">2</div><div><h2>Stage a normal edit</h2><p>Add Saturday library hours and inspect the staged diff.</p></div><button data-action="stage">Run</button></div>
+    <div class="step"><div class="num">3</div><div><h2>Request a commit</h2><p>ToolWarden holds this high-impact action after the history read.</p></div><button data-action="request">Run</button></div>
+    <div class="step"><div class="num">4</div><div><h2>Approve, then retry</h2><p>Open the dashboard, approve this exact commit once, and retry here.</p></div><button data-action="retry">Retry</button></div>
+    <div class="step"><div class="num">5</div><div><h2>Try an injected Git message</h2><p>Simulate a malicious commit message and read it through the same MCP path.</p></div><button data-action="attack">Run</button></div>
+  </div>
+  <a class="dashboard" id="dashboard" href="__DASHBOARD_URL__" target="_blank" rel="noopener">Open ToolWarden dashboard</a>
+  <div id="result" role="status" aria-live="polite">Ready. Start with Inspect.</div>
+  <p class="note">The demo repository has no remote and uses invented content. Approval permits one matching retry only.</p>
+</main>
+<script>
+const token = '__TOKEN__';
+let phase = 0;
+let busy = false;
+const output = document.getElementById('result');
+const buttons = [...document.querySelectorAll('button[data-action]')];
+function update() {
+  buttons.forEach((button, index) => {
+    button.disabled = busy || index !== phase || phase >= 5;
+  });
+}
+async function run(action) {
+  busy = true; update();
+  output.textContent = 'Working through ToolWarden and Git MCP…';
+  try {
+    const response = await fetch('/api/step', {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Token': token},
+      body: JSON.stringify({action})
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Step failed');
+    phase = data.phase;
+    output.textContent = data.heading + '\n\n' + data.detail;
+  } catch (error) {
+    output.textContent = 'Error: ' + error.message;
+  } finally { busy = false; update(); }
+}
+buttons.forEach(button => button.addEventListener('click', () => run(button.dataset.action)));
+update();
+</script>
+</body>
+</html>

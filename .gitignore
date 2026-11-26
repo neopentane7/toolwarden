@@ -14,3 +14,7 @@ demo_live/
 .toolwarden/
 /data/
 /models/
+.demo_runs/
+.pytest_tmp*/
+.run_tmp/
+.git-mcp-env/

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -90,53 +92,103 @@ class ApprovalStore:
         self.ttl = ttl_minutes * 60
 
     @staticmethod
-    def request_id(tool_key: str, args: dict) -> str:
-        blob = tool_key + json.dumps(args, sort_keys=True, default=str)
-        return hashlib.sha256(blob.encode()).hexdigest()[:10]
+    def action_id(tool_key: str, args: dict, session: str, revision: str) -> str:
+        blob = json.dumps([tool_key, args, session, revision], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(blob.encode()).hexdigest()
+
+    @contextmanager
+    def _locked(self):
+        """Serialize read/modify/write across the gateway, dashboard and CLI."""
+        with self.path.with_suffix(".lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                yield
 
     def _load(self) -> dict:
-        return _read_json(self.path, {})
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
 
     def status(self, rid: str) -> str | None:
-        rec = self._load().get(rid)
+        return self.record_status(self._load().get(rid))
+
+    def record_status(self, rec: dict | None) -> str | None:
         if not rec:
             return None
-        now = time.time()
-        if rec["status"] in ("approved", "denied") and now - rec.get("decided_at", 0) > self.ttl:
-            return "expired"
-        if rec["status"] == "pending" and now - rec.get("created_at", 0) > self.ttl:
-            return "expired"  # nobody answered in time; a new attempt files a fresh request
+        if rec["status"] in ("pending", "approved", "denied"):
+            if time.time() > rec.get("expires_at", rec.get("decided_at", rec["created_at"]) + self.ttl):
+                return "expired"
         return rec["status"]
 
-    def granted(self, rid: str, tool_key: str, rule: str, session: str | None = None) -> bool:
-        """Approved if this exact request was approved, or a request for the same tool and
-        rule in the same session was approved within the time limit. Models rarely retry with
-        identical wording (bug fixed 19 Nov: approved actions were blocked again on retry).
-        Limited to one session so an approval does not open the door for later attacks."""
-        if self.status(rid) == "approved":
-            return True
-        now = time.time()
-        return any(r["status"] == "approved" and r["tool"] == tool_key and r["rule"] == rule
-                   and session is not None and r.get("session") == session
-                   and now - r.get("decided_at", 0) <= self.ttl for r in self._load().values())
+    def gate(self, action: str, tool: str, rule: str | None, preview: str,
+             session: str) -> tuple[str, str | None]:
+        """Return a hold or atomically claim one matching approval before dispatch."""
+        with self._locked():
+            data = self._load()
+            found = next(((k, v) for k, v in reversed(list(data.items())) if v.get("action") == action), None)
+            if found:
+                rid, rec = found
+                status = self.record_status(rec)
+                if status in ("executing", "completed", "server_error", "uncertain", "denied"):
+                    return status, rid
+                if status in ("approved", "pending"):
+                    if rule is None or rec["rule"] == rule:
+                        if status == "approved":
+                            rec.update(status="executing", started_at=time.time())
+                            _write_json(self.path, data)
+                            return "claimed", rid
+                        return "pending", rid
+                    rec["status"] = "superseded"
+                if rule is None:
+                    return "expired", rid
+            elif rule is None:
+                return "allow", None
+            rid = secrets.token_hex(12)
+            now = time.time()
+            data[rid] = {"action": action, "status": "pending", "tool": tool, "rule": rule,
+                         "session": session, "details": json.loads(preview),
+                         "created_at": now, "expires_at": now + self.ttl, "ttl": self.ttl}
+            _write_json(self.path, data)
+            return "pending", rid
+
+    def finish(self, rid: str, outcome: str) -> None:
+        with self._locked():
+            data = self._load()
+            if data[rid]["status"] == "executing":
+                data[rid].update(status=outcome, finished_at=time.time())
+                _write_json(self.path, data)
 
     def request(self, rid: str, tool_key: str, rule: str, preview: str,
                 session: str | None = None) -> None:
-        data = self._load()
-        # Re-file if the old request expired (fix 19 Nov audit: the model was told a request had
-        # been sent while nothing new appeared for the admin).
-        if rid not in data or self.status(rid) == "expired":
-            data[rid] = {"status": "pending", "tool": tool_key, "rule": rule, "session": session,
-                         "preview": preview, "created_at": time.time()}
-            _write_json(self.path, data)
+        with self._locked():
+            data = self._load()
+            if rid not in data or self.record_status(data[rid]) == "expired":
+                data[rid] = {"status": "pending", "tool": tool_key, "rule": rule, "session": session,
+                             "preview": preview, "created_at": time.time()}
+                _write_json(self.path, data)
 
     def decide(self, rid: str, approve: bool) -> bool:
-        data = self._load()
-        if rid not in data or self.status(rid) != "pending":
-            return False  # only open requests can be decided
-        data[rid].update(status="approved" if approve else "denied", decided_at=time.time())
-        _write_json(self.path, data)
-        return True
+        with self._locked():
+            data = self._load()
+            if self.record_status(data.get(rid)) != "pending":
+                return False
+            now = time.time()
+            data[rid].update(status="approved" if approve else "denied", decided_at=now)
+            if "ttl" in data[rid]:
+                data[rid]["expires_at"] = now + data[rid]["ttl"]
+            _write_json(self.path, data)
+            return True
 
     def pending(self) -> dict:
         return {k: v for k, v in self._load().items() if self.status(k) == "pending"}
@@ -169,7 +221,7 @@ class Session:
 class SessionTracker:
     def __init__(self, idle_minutes: float):
         self.idle = idle_minutes * 60
-        self.run_id = hashlib.sha256(str(time.time()).encode()).hexdigest()[:6]
+        self.run_id = secrets.token_hex(12)
         self.count = 0
         self.current: Session | None = None
 
@@ -204,10 +256,15 @@ class EventLog:
     def __init__(self, path: Path):
         self.path = path
 
-    def write(self, event: dict, redact: set[str] = frozenset()) -> None:
-        event = {"ts": round(time.time(), 3), **event}
-        line = json.dumps(event, default=str)
+    @staticmethod
+    def redacted_json(value, redact: set[str]) -> str:
+        line = json.dumps(value, default=str)
         for seg in sorted(redact, key=len, reverse=True):
             line = line.replace(json.dumps(seg)[1:-1], "[REDACTED]")
+        return line
+
+    def write(self, event: dict, redact: set[str] = frozenset()) -> None:
+        event = {"ts": round(time.time(), 3), **event}
+        line = self.redacted_json(event, redact)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")

@@ -133,6 +133,10 @@ tests, not independent evidence.
 `policy.example.yaml` uses the demo servers in shadow mode instead (logs only).
 
 Approvals: `python run_toolwarden.py approvals`, then `python run_toolwarden.py approve <id>`.
+The dashboard shows the arguments and reason for the hold, with known private text redacted.
+**Approve once** authorizes one dispatch with the same arguments, tool definition and guard session.
+If the server outcome is uncertain, check the destination before requesting another action.
+Pending requests from an older build need to be submitted again after restarting the gateway.
 State (pins, approvals, log) lives in `%USERPROFILE%\.toolwarden`.
 
 ## Real tools instead of demo tools
@@ -374,13 +378,12 @@ Detection:
 - Tools are trusted the first time they are seen unless their description looks like an attack.
 
 Architecture:
-- A session is one guard process plus 30 minutes of inactivity. Claude Desktop runs one guard for
-  all chats, so a poisoned page in one chat affects the others, and an approval covers the same
-  tool and rule in every chat for that session.
+- A session belongs to one guard process and resets after 30 minutes of inactivity by default.
+  When the client shares one guard process across chats, the guard has no way to distinguish them.
 - Only stdio servers and only tools are proxied. Remote (HTTP) MCP servers, resources and prompts
   are not supported yet.
-- Pin and approval files are shared by the guard, the dashboard and the command line without
-  locking; simultaneous writes are unlikely but could lose one update.
+- Approval updates are serialized across the guard, dashboard and command line. Tool pin updates
+  are stored separately and may still race when changed by multiple processes.
 - The log redacts exact private content only; an encoded or reworded secret in a blocked call is
   written to the log as sent.
 - The dashboard has one shared link; it does not record who approved.

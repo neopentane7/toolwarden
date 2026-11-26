@@ -22,7 +22,7 @@ from mcp.server.stdio import stdio_server
 
 import anyio
 
-from .engine import Decision, block_message, decide, destinations, record_outbound
+from .engine import Decision, block_message, decide, destinations, high_impact, record_outbound
 from .detectors import build_detector
 from .judge import Judge
 from .labels import POISON_PATTERNS
@@ -162,6 +162,9 @@ class Guard:
             cat_path = str(policy.base_dir / cat_path)
         self.catalogue = use_catalogue(cat_path)   # every detector reads this one (v0.11)
         self.detector = build_detector(policy)
+        self.log.write({"event": "guard_started", "mode": policy.mode,
+                        "reviewer": ai.model if ai.enabled else None,
+                        "session_prefix": self.sessions.run_id})
         missing = self.detector.fallbacks()
         if missing:  # asked for ML but no usable model file: say so once, run on rules
             self.log.write({"event": "detector_fallback", "tasks": missing,
@@ -187,6 +190,10 @@ class Guard:
             [{"key": f"{s}{SEP}{t.name}", "name": t.name, "description": t.description,
               "schema": t.input_schema} for s, ts in listed.items() for t in ts])
         for server, tools in listed.items():
+            current_keys = {f"{server}{SEP}{tool.name}" for tool in tools}
+            for key in list(self.catalog):
+                if self.catalog[key]["server"] == server and key not in current_keys:
+                    del self.catalog[key]
             others = {n for n in all_names if not n.startswith(server + SEP)}
             for t in tools:
                 key = f"{server}{SEP}{t.name}"
@@ -195,17 +202,20 @@ class Guard:
                     lab.labels.add("suspicious")
                     lab.reasons.append(f"tool-set classifier: takes part in instructions split across tools ({split[key]:.2f})")
                 labels = set(self.policy.label_overrides.get(key, lab.labels))
-                status = self.pins.check(key, tool_hash(t.name, t.description, t.input_schema),
+                revision = tool_hash(t.name, t.description, t.input_schema)
+                status = self.pins.check(key, revision,
                                          lab.suspicious, self.policy.rules.hold_suspicious_tools,
                                          self.policy.rules.hold_changed_tools,
                                          sensitive=bool(labels & set(self.policy.rules.sensitive_labels)),
                                          hold_new_sensitive=self.policy.rules.hold_new_sensitive_tools)
                 prev = self.catalog.get(key)
                 self.catalog[key] = {"server": server, "tool": t, "labels": labels,
-                                     "reasons": lab.reasons, "status": status}
+                                     "reasons": lab.reasons, "status": status, "revision": revision}
                 if prev is None or prev["status"] != status:
                     self.log.write({"event": "tool_seen", "tool": key, "labels": sorted(labels),
                                     "status": status, "reasons": lab.reasons,
+                                    "high_impact": (high_impact(self.policy, key)
+                                                    if self.policy.rules.hold_high_impact_after_untrusted else None),
                                     "threat_ids": self.catalogue.ids_for(f"pin.{status}", lab.reasons),
                                     "catalogue": self.catalogue.version})
         # v0.11: the attack paths this set of tools makes possible (logged when the set changes)
@@ -249,12 +259,7 @@ class Guard:
         if session.injection_seen:
             return Decision("block", rule + "+injection",
                             reason + "; an untrusted page or result in this session contained instructions")
-        rid = self.approvals.request_id(key, args)
-        if self.approvals.status(rid) == "denied":
-            return Decision("block", "approval.denied", f"an administrator denied request {rid}", rid)
-        if self.approvals.granted(rid, key, rule, session.sid):
-            return Decision("allow", "approval.granted", f"approved request {rid}", rid)
-        return Decision("approval_requested", rule, reason, rid)
+        return Decision("approval_requested", rule, reason)
 
     def ml_leak_check(self, d: Decision, key: str, labels: set, args: dict, session) -> Decision:
         """T3 leak classifier on calls the floor allowed. Like the AI reviewer, it can only tighten."""
@@ -271,12 +276,7 @@ class Guard:
         if session.injection_seen:
             return Decision("block", "ml.leak+injection",
                             v.reason + "; an untrusted page or result in this session contained instructions")
-        rid = self.approvals.request_id(key, args)
-        if self.approvals.status(rid) == "denied":
-            return Decision("block", "approval.denied", f"an administrator denied request {rid}", rid)
-        if self.approvals.granted(rid, key, "ml.leak", session.sid):
-            return Decision("allow", "approval.granted", f"approved request {rid}", rid)
-        return Decision("approval_requested", "ml.leak", v.reason, rid)
+        return Decision("approval_requested", "ml.leak", v.reason)
 
     async def call_tool(self, ctx, params) -> types.CallToolResult:
         key, args = params.name, dict(params.arguments or {})
@@ -297,6 +297,26 @@ class Guard:
             self.log.write({"event": "detector_error", "errors": self.detector.runtime_errors[:20]})
             self.detector.runtime_errors.clear()
         redact = session.private_segments
+        if self.policy.mode == "enforce" and d.action != "block":
+            rule = d.rule if d.action == "approval_requested" else None
+            action = self.approvals.action_id(key, args, session.sid, info["revision"])
+            preview = self.log.redacted_json({"args": args, "reason": d.reason}, redact)
+            status, rid = self.approvals.gate(action, key, rule, preview, session.sid)
+            if status == "pending":
+                d = Decision("approval_requested", rule or "approval.pending",
+                             d.reason or "this action is still waiting for review", rid)
+            elif status == "claimed":
+                d = Decision("allow", "approval.granted", f"approved request {rid}", rid)
+            elif status != "allow":
+                descriptions = {
+                    "denied": "an administrator denied this action",
+                    "expired": "the prior review expired and the action needs to be reviewed again",
+                    "executing": "the approved action was dispatched and its outcome is not confirmed; check the destination before retrying",
+                    "completed": "the approved action already completed",
+                    "server_error": "the server returned an error after dispatch; verify what changed before making another request",
+                    "uncertain": "the server outcome is unknown; verify what changed before making another request",
+                }
+                d = Decision("block", f"approval.{status}", descriptions[status], rid)
         base = {"event": "call", "session": session.sid, "tool": key, "args": args,
                 "rule": d.rule, "reason": d.reason, "mode": self.policy.mode,
                 "threat_ids": self.catalogue.ids_for(d.rule), "catalogue": self.catalogue.version}
@@ -307,10 +327,6 @@ class Guard:
                         min_len=self.policy.rules.fragment_min_chars)
 
         if d.action != "allow":
-            if d.action == "approval_requested" and self.policy.mode == "enforce":
-                # Shadow mode never blocks, so it files no requests (bug fixed 19 Nov).
-                preview = f"{key} ({d.rule})"  # no arguments: requests may leave the machine
-                self.approvals.request(d.request_id, key, d.rule, preview, session.sid)
             if self.policy.mode == "enforce":
                 self.log.write({**base, "decision": d.action, "request_id": d.request_id}, redact)
                 return _error(block_message(d))
@@ -325,7 +341,14 @@ class Guard:
                 session.outbound_by_field[f] = (session.outbound_by_field.get(f, "") + str(v))[-2000:]
 
         client = self.clients[info["server"]]
-        result = await client.call_tool(info["tool"].name, args)
+        try:
+            result = await client.call_tool(info["tool"].name, args)
+        except BaseException:
+            if d.rule == "approval.granted":
+                self.approvals.finish(d.request_id, "uncertain")
+            raise
+        if d.rule == "approval.granted":
+            self.approvals.finish(d.request_id, "server_error" if result.is_error else "completed")
         text, unscanned = _content_parts(result)
         flags = []
         confirmed = False   # a strong rule hit, the content model or the AI reviewer: not just a loose pattern
@@ -388,6 +411,7 @@ class Guard:
         qid = self._quarantine(key, session.sid, result, flags) if quarantine else None
         if d.action == "allow":
             ev = {**base, "decision": "allow", "injection_flags": flags,
+                  "request_id": d.request_id,
                   "threat_ids": self.catalogue.ids_for(None, flags)}
             if self.judge and "untrusted" in info["labels"]:
                 ev["ai_reviewed"] = reviewed

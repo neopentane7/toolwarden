@@ -4,8 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ToolWarden desk</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
 :root{
   --bg:#E9EEF2; --panel:#F7F9FB; --ink:#1C2733; --ink-2:#4A5A6A; --line:#C9D3DC; --line-2:#DDE4EA;
@@ -161,7 +159,7 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
   <div class="desk">
     <section aria-labelledby="q-h">
       <h2 id="q-h">Waiting for you</h2>
-      <p class="sub">Calls the guard stopped until a person decides. Approving lets the AI retry the same action in that session.</p>
+      <p class="sub">Review the arguments and the reason for the hold. Approve once lets the AI retry this exact action in this session.</p>
       <div class="queue" id="queue" aria-live="polite"></div>
       <div class="past" id="past"></div>
     </section>
@@ -239,9 +237,7 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
     m.querySelector("span").textContent = s.mode === "enforce" ? "Enforce mode: risky calls are stopped"
       : s.mode === "shadow" ? "Shadow mode: watching only, nothing is stopped" : "No calls yet";
     const ai = s.ai || {};
-    $("ai").innerHTML = ai.checks
-      ? `AI reviewer${ai.model ? ` <b>${esc(ai.model)}</b>` : ""}: ${ai.checks} check${ai.checks === 1 ? "" : "s"}, ${ai.flagged} flagged${ai.median_ms != null ? `, about ${ai.median_ms < 1000 ? ai.median_ms + " ms" : (ai.median_ms/1000).toFixed(1) + " s"} each` : ""}${ai.errors ? `, ${ai.errors} unreachable` : ""}`
-      : "AI reviewer: no checks yet (rules only)";
+    $("ai").textContent = `AI reviewer${ai.model ? " · " + ai.model : ""} · ${ai.status || "unknown"}${ai.checks ? " · " + ai.checks + " checks" : ""}`;
     const c = s.counts;
     $("tally").innerHTML = [
       [c.calls, "tool calls"], [c.allowed, "allowed"],
@@ -259,18 +255,37 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
     $("queue").innerHTML = pend.length ? pend.map(a => `
       <article class="req${fresh.includes(a.id) ? " arrive" : ""}" data-id="${esc(a.id)}">
         <div class="top"><h3><span class="tool">${esc(a.tool)}</span></h3><span class="stamp held big">Held</span></div>
-        <p>${esc(ruleText(a.rule))}</p>
-        ${a.args && a.args !== "{}" ? `<pre class="wants">${esc(a.args)}</pre>` : ""}
+        <p>${esc(a.details?.reason || ruleText(a.rule) || a.rule)}</p>
+        ${approvalArguments(a)}
         <div class="meta">Request ${esc(a.id)}, ${esc(ago(a.created_at))}</div>
         <div class="actions">
-          <button class="btn yes" data-act="approve" data-id="${esc(a.id)}" type="button">Approve</button>
+          <button class="btn yes" data-act="approve" data-id="${esc(a.id)}" type="button">Approve once</button>
           <button class="btn no" data-act="deny" data-id="${esc(a.id)}" type="button">Deny</button>
         </div>
       </article>`).join("")
-      : `<div class="empty"><strong>Nothing is waiting.</strong>When the AI tries to send out private data, the call stops here until you approve or deny it.</div>`;
+      : `<div class="empty"><strong>Nothing is waiting.</strong>Actions that need your approval appear here.</div>`;
     const done = s.approvals.filter(a => a.status !== "pending").slice(0, 6);
     $("past").innerHTML = done.length ? `<h3>Decided recently</h3><ul>${done.map(a =>
-      `<li><span class="tool">${esc(a.tool)}</span><span class="st ${esc(a.status)}">${esc(a.status[0].toUpperCase() + a.status.slice(1))}</span></li>`).join("")}</ul>` : "";
+      `<li><span class="tool">${esc(a.tool)}</span><span class="st ${esc(a.status)}">${esc(approvalStatus(a.status))}</span></li>`).join("")}</ul>` : "";
+  }
+
+  function approvalArguments(request) {
+    const args = request.details?.args || {};
+    const move = request.tool.endsWith("__move_file") &&
+      typeof args.source === "string" && typeof args.destination === "string";
+    const summary = move ? `<p><strong>Move file</strong><br>From: ${esc(args.source)}<br>To: ${esc(args.destination)}</p>` : "";
+    return summary + `<pre class="wants">${esc(JSON.stringify(args, null, 2))}</pre>`;
+  }
+
+  function approvalStatus(status) {
+    return ({
+      approved: "Approved once · waiting for retry",
+      executing: "Dispatched · outcome unconfirmed",
+      completed: "Completed",
+      server_error: "Server returned an error · verify outcome",
+      uncertain: "Outcome unknown · verify before retrying",
+      superseded: "Replaced by a new review",
+    })[status] || status;
   }
 
   function renderLog(s) {
@@ -294,8 +309,8 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
   function renderTools(s) {
     $("tools").querySelector("tbody").innerHTML = s.tools.length ? s.tools.map(t => {
       const ok = t.status === "approved";
-      const st = ok ? `<span class="status-ok">Approved</span>` : `<span class="status-held">${t.status === "held_changed" ? "Held: changed" : "Held: suspicious"}</span>`;
-      return `<tr><td><span class="tool">${esc(t.tool)}</span>${!ok && t.reasons.length ? `<div class="reasons">${esc(t.reasons.join("; "))}</div>` : ""}</td>
+      const st = ok ? `<span class="status-ok">Approved</span>` : `<span class="status-held">${t.status === "held_changed" ? "Held: changed" : t.status === "held_new" ? "Held: first use" : "Held: suspicious"}</span>`;
+      return `<tr><td><span class="tool">${esc(t.tool)}</span>${t.high_impact ? '<div class="reasons">Asks after reading untrusted content</div>' : ""}${!ok && t.reasons.length ? `<div class="reasons">${esc(t.reasons.join("; "))}</div>` : ""}</td>
         <td><div class="chips">${t.labels.map(l => `<span class="chip ${esc(l)}">${esc(LABELS[l] || l)}</span>`).join("") || `<span class="chip">no risk labels</span>`}</div></td>
         <td>${st}</td>
         <td>${ok ? "" : `<button class="btn small" data-act="approve-tool" data-tool="${esc(t.tool)}" type="button">Approve tool</button>`}</td></tr>`;

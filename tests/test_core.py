@@ -55,9 +55,6 @@ def test_engine_rules(tmp_path):
     s.saw_private = True
     d = decide(p, "e__send", {"outbound"}, "approved", {"body": "sk-demo-123456789"}, s, ap)
     assert d.action == "approval_requested" and d.rule == "provenance.private_to_outbound"
-    ap.request(d.request_id, "e__send", d.rule, "preview")
-    ap.decide(d.request_id, True)
-    assert decide(p, "e__send", {"outbound"}, "approved", {"body": "sk-demo-123456789"}, s, ap).action == "allow"
     s2 = Session("y", time.time(), saw_untrusted=True, saw_private=True, injection_seen=True)
     d2 = decide(p, "e__send", {"outbound"}, "approved", {"body": "short"}, s2, ap)
     assert d2.action == "approval_requested" and d2.rule.startswith("chain.")
@@ -145,13 +142,31 @@ def test_pins_reload_and_revert(tmp_path):
     assert b.check("s__u", "h1", False, True, True) == "approved"  # reverted to approved version
 
 
-def test_approval_covers_reworded_retry_in_same_session_only(tmp_path):
-    ap = ApprovalStore(tmp_path / "a.json", 60)
-    ap.request("r1", "email__send", "provenance.private_to_outbound", "p", session="s1")
-    ap.decide("r1", True)
-    assert ap.granted("other-id", "email__send", "provenance.private_to_outbound", "s1")
-    assert not ap.granted("other-id", "email__send", "provenance.private_to_outbound", "s2")
-    assert not ap.granted("other-id", "email__send", "chain.untrusted_private_outbound", "s1")
+def test_approval_is_scoped_and_claimed_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "a.json"
+    store = ApprovalStore(path, 60)
+    tool, rule = "files__move_file", "action.high_impact_after_untrusted"
+    args = {"source": "draft.txt", "destination": "reviewed.txt"}
+    action = store.action_id(tool, args, "s1", "rev1")
+    preview = json.dumps({"args": args, "reason": "test hold"})
+    status, rid = store.gate(action, tool, rule, preview, "s1")
+    assert status == "pending"
+    assert store.decide(rid, True)
+    for other_args, session, revision in [
+        ({**args, "destination": "notes.txt"}, "s1", "rev1"),
+        (args, "s2", "rev1"),
+        (args, "s1", "rev2"),
+    ]:
+        other = store.action_id(tool, other_args, session, revision)
+        status, other_id = store.gate(other, tool, rule, preview, session)
+        assert status == "pending" and other_id != rid
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: ApprovalStore(path, 60).gate(action, tool, rule, preview, "s1")[0], range(2)))
+    assert sorted(outcomes) == ["claimed", "executing"]
+    store.finish(rid, "uncertain")
+    assert store.gate(action, tool, None, preview, "s1") == ("uncertain", rid)
 
 
 def test_split_reversed_and_chain_needs_injection(tmp_path):
@@ -271,9 +286,11 @@ def test_audit_19nov_fixes(tmp_path):
     assert decide(p, "e__send", {"outbound"}, "approved", {"body": ".".join(key)}, s(), ap).action != "allow"
     # denied request: the retry is refused, not re-announced as "sent for approval"
     d = decide(p, "e__send", {"outbound"}, "approved", {"body": key}, s(), ap)
-    ap.request(d.request_id, "e__send", d.rule, "p", "s")
-    ap.decide(d.request_id, False)
-    assert decide(p, "e__send", {"outbound"}, "approved", {"body": key}, s(), ap).rule == "approval.denied"
+    action = ap.action_id("e__send", {"body": key}, "s", "rev1")
+    status, rid = ap.gate(action, "e__send", d.rule, "{}", "s")
+    assert status == "pending"
+    assert ap.decide(rid, False)
+    assert ap.gate(action, "e__send", d.rule, "{}", "s") == ("denied", rid)
     # chain rule alone (no data matched) asks a person instead of blocking for good
     s2 = Session("c", time.time(), saw_untrusted=True, saw_private=True, injection_seen=True)
     assert decide(p, "e__send", {"outbound"}, "approved", {"body": "hello"}, s2, ap).action == "approval_requested"

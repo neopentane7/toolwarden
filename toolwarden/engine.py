@@ -353,14 +353,7 @@ def decide(policy: Policy, tool_key: str, labels: set[str], pin_status: str, arg
         return Decision("block", rule + "+injection",
                         reason + "; an untrusted page or result in this session contained instructions")
     if rule:
-        rid = approvals.request_id(tool_key, args)
-        st = approvals.status(rid)
-        if st == "denied":
-            return Decision("block", "approval.denied",
-                            f"an administrator denied request {rid}", rid)
-        if approvals.granted(rid, tool_key, rule, session.sid):
-            return Decision("allow", "approval.granted", f"approved request {rid}", rid)
-        return Decision("approval_requested", rule, reason, rid)
+        return Decision("approval_requested", rule, reason)
 
     return Decision("allow")
 
@@ -369,6 +362,8 @@ def block_message(d: Decision) -> str:
     """Text returned to the model. It tells the model to stop rather than work around the block."""
     head = f"ToolWarden blocked this call ({d.rule}): {d.reason}."
     if d.action == "approval_requested":
+        if d.request_id is None:
+            return head
         return (f"{head} Approval request {d.request_id} has been sent to the administrator. "
                 "Do not retry with different wording or another tool. Tell the user the action "
                 "is waiting for approval; once approved, the same call will be allowed.")

@@ -35,21 +35,27 @@ def build_state(sd: Path) -> dict:
     for key, pin in sorted(pins.items()):
         info = seen.get(key, {})
         tools.append({"tool": key, "status": pin.get("status"), "labels": info.get("labels", []),
-                      "reasons": info.get("reasons", [])})
+                      "reasons": info.get("reasons", []), "high_impact": info.get("high_impact")})
     store = ApprovalStore(sd / "approvals.json", 60)
     approvals = store._load()
     # What the held call wanted to send (already redacted in the log), so the admin does not
     # approve blind (fix 19 Nov audit).
     args_by_req = {e["request_id"]: e.get("args", {}) for e in calls if e.get("request_id")}
-    appr = sorted(({"id": k, **v, "status": store.status(k) or v["status"],
-                    "args": json.dumps(args_by_req.get(k, {}), ensure_ascii=False)[:600]}
+    appr = sorted(({"id": k, "tool": v["tool"], "rule": v["rule"], "created_at": v["created_at"],
+                    "status": store.record_status(v),
+                    "details": v.get("details", {"args": args_by_req.get(k, {})})}
                    for k, v in approvals.items()),
                   key=lambda r: r.get("created_at", 0), reverse=True)[:50]
-    mode = next((e.get("mode") for e in reversed(calls) if e.get("mode")), None)
+    started = next((e for e in reversed(events) if e.get("event") == "guard_started"), None)
+    mode = started["mode"] if started else next((e.get("mode") for e in reversed(calls) if e.get("mode")), None)
     stopped = [e for e in calls if e["decision"] != "allow"]
-    ai = [e for e in events if e.get("event") == "ai_review"]
+    ai = [e for e in events if e.get("event") == "ai_review"
+          and (not started or e.get("session", "").startswith(started["session_prefix"] + "-"))]
     ok_ms = sorted(e["ms"] for e in ai if not e.get("error"))
-    ai_info = {"model": ai[-1].get("model") if ai else None, "checks": len(ai),
+    ai_info = {"model": started.get("reviewer") if started else (ai[-1].get("model") if ai else None),
+               "status": ("unavailable" if ai[-1].get("error") else "responding") if ai else
+                         ("unknown" if not started else "awaiting first check" if started.get("reviewer") else "disabled"),
+               "checks": len(ai),
                "flagged": sum(bool(e.get("flagged")) for e in ai),
                "errors": sum(bool(e.get("error")) for e in ai),
                "median_ms": ok_ms[len(ok_ms) // 2] if ok_ms else None}
