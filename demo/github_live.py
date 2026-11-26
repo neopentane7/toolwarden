@@ -25,6 +25,8 @@ class GitHubLive:
         self.url = github_url(url)
         self.git_url = self.url + ".git"
         self.activity = base / "activity"
+        self.work_branch = "main"
+        self.event_branch = f"demo-events-{base.name}"
         self.lock = threading.Lock()
         self.git_env = {**os.environ, **git_env}
         # The normal credential helper may be needed for authenticated pushes.
@@ -41,24 +43,26 @@ class GitHubLive:
 
     def start(self) -> None:
         self.git(self.repo, "remote", "add", "origin", self.git_url)
-        self.git(self.repo, "push", "-u", "origin", "main")
+        if self.git(self.repo, "ls-remote", "--heads", "origin", "main"):
+            self.work_branch = f"demo-run-{self.base.name}"
+        self.git(self.repo, "push", "-u", "origin", f"main:refs/heads/{self.work_branch}")
         self.activity.mkdir()
-        self.git(self.activity, "init", "--initial-branch=demo-events", "--template=")
+        self.git(self.activity, "init", f"--initial-branch={self.event_branch}", "--template=")
         self.git(self.activity, "remote", "add", "origin", self.git_url)
         (self.activity / "README.md").write_text(
             "# ToolWarden live demo events\n\n"
             "This branch records sanitized frontend clicks and dashboard decisions. "
-            "The actual Git work is on `main`. GitHub sync is performed by the demo presenter "
+            f"The actual Git work is on `{self.work_branch}`. GitHub sync is performed by the demo presenter "
             "after ToolWarden decisions; Git push is not an MCP tool in this demo.\n",
             encoding="utf-8")
         (self.activity / "events.jsonl").write_text("", encoding="utf-8")
         self.git(self.activity, "add", "README.md", "events.jsonl")
         self.git(self.activity, "commit", "-m", "Start ToolWarden live event ledger")
-        self.git(self.activity, "push", "-u", "origin", "demo-events")
+        self.git(self.activity, "push", "-u", "origin", self.event_branch)
         self.record("system", "started", "Disposable repository created and linked to GitHub")
 
     def push_main(self) -> None:
-        self.git(self.repo, "push", "origin", "main")
+        self.git(self.repo, "push", "origin", f"main:refs/heads/{self.work_branch}")
 
     def record(self, source: str, action: str, result: str) -> None:
         with self.lock:
@@ -68,4 +72,4 @@ class GitHubLive:
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
             self.git(self.activity, "add", "events.jsonl")
             self.git(self.activity, "commit", "-m", f"Demo: {source} {action}")
-            self.git(self.activity, "push", "origin", "demo-events")
+            self.git(self.activity, "push", "origin", self.event_branch)

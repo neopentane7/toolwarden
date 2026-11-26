@@ -38,10 +38,11 @@ The fifth step seeds the malicious commit directly in the disposable repository 
 
 ## Optional live GitHub view
 
-Create a **new empty private GitHub repository** for invented demo data, then add
+Create a **private GitHub repository** for invented demo data, then add
 `--github-repo https://github.com/OWNER/REPO` to the start command. Use a Git credential
-helper that can push from this computer. The demo pushes the initial synthetic repo to
-`main` and creates a separate `demo-events` branch with `events.jsonl`.
+helper that can push from this computer. On the first run, the demo pushes the initial
+synthetic repository to `main`; later runs create a new work branch. Every run creates
+a separate `demo-events-*` branch with `events.jsonl`. The terminal prints both exact links.
 
 ```powershell
 python demo\real_git_workflow.py `
@@ -51,12 +52,12 @@ python demo\real_git_workflow.py `
   --github-repo https://github.com/OWNER/REPO
 ```
 
-Keep three windows open: the frontend, ToolWarden dashboard, and GitHub's
-`demo-events/events.jsonl` file. Refresh GitHub after each click. The event log records
+Keep three windows open: the frontend, ToolWarden dashboard, and the printed GitHub
+`events.jsonl` link. Refresh GitHub after each click. The event log records
 which frontend button was clicked and whether ToolWarden allowed or held it. Clicking
 **Approve once** on the dashboard adds a separate dashboard event. The approved commit
-appears on `main` only after **Retry**; the stage and held request do not create GitHub
-commits. The last step pushes a synthetic attacker-controlled commit message to `main`
+appears on that run's work branch only after **Retry**; the stage and held request do not create GitHub
+commits. The last step pushes a synthetic attacker-controlled commit message to the work branch
 and records that its MCP result was quarantined.
 
 The GitHub synchronization is performed by the demo presenter after the guard's

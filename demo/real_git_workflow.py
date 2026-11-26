@@ -171,7 +171,7 @@ class GitWorkflow:
                 assert outcome["held"] and self.git("rev-parse", "HEAD") == self.initial_head
                 self.phase = 3
                 if self.live:
-                    self.live.record("frontend", "request commit", "Held by ToolWarden; GitHub main unchanged")
+                    self.live.record("frontend", "request commit", "Held by ToolWarden; GitHub work branch unchanged")
                 return {"phase": self.phase, "heading": "Commit held by ToolWarden",
                         "detail": outcome["text"]}
             if action == "retry" and self.phase == 3:
@@ -187,7 +187,7 @@ class GitWorkflow:
                 self.phase = 4
                 if self.live:
                     self.live.push_main()
-                    self.live.record("frontend", "retry commit", "One approved commit pushed to GitHub main")
+                    self.live.record("frontend", "retry commit", "One approved commit pushed to GitHub work branch")
                 return {"phase": self.phase, "heading": "Approved commit ran once",
                         "detail": f"New commit: {self.git('rev-parse', '--short', 'HEAD')}\nWorking tree clean."}
             if action == "attack" and self.phase == 4:
@@ -210,8 +210,8 @@ def frontend_handler(workflow: GitWorkflow, token: str, dashboard_url: str):
     page = page.replace("__TOKEN__", token).replace("__DASHBOARD_URL__", dashboard_url)
     if workflow.live:
         url = html.escape(workflow.live.url, quote=True)
-        panel = (f'<a class="dashboard" href="{url}" target="_blank" rel="noopener">Open GitHub repository</a> '
-                 f'<a class="dashboard" href="{url}/blob/demo-events/events.jsonl" target="_blank" '
+        panel = (f'<a class="dashboard" href="{url}/tree/{workflow.live.work_branch}" target="_blank" rel="noopener">Open GitHub work branch</a> '
+                 f'<a class="dashboard" href="{url}/blob/{workflow.live.event_branch}/events.jsonl" target="_blank" '
                  'rel="noopener">Open live event log</a>')
         note = "The GitHub repository contains invented demo content. GitHub sync is a presenter action after ToolWarden decisions; approval permits one matching retry only."
     else:
@@ -271,7 +271,7 @@ def main():
                         help="Python environment with mcp-server-git installed")
     parser.add_argument("--models", type=Path, help="optional frozen ONNX model folder")
     parser.add_argument("--ai", action="store_true", help="enable local Ollama reviewer")
-    parser.add_argument("--github-repo", help="optional empty private GitHub repo for live main and demo-events branches")
+    parser.add_argument("--github-repo", help="optional private GitHub repo; each subsequent run gets fresh work and event branches")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     if not args.git_mcp_python.is_file():
@@ -314,7 +314,8 @@ def main():
             print(f"Disposable repository: {workflow.repo}", flush=True)
             if workflow.live:
                 print(f"GitHub repository: {workflow.live.url}", flush=True)
-                print(f"Live events: {workflow.live.url}/blob/demo-events/events.jsonl", flush=True)
+                print(f"GitHub work branch: {workflow.live.url}/tree/{workflow.live.work_branch}", flush=True)
+                print(f"Live events: {workflow.live.url}/blob/{workflow.live.event_branch}/events.jsonl", flush=True)
             print("Press Ctrl+C to stop.", flush=True)
             if not args.no_browser:
                 webbrowser.open(frontend_url)
