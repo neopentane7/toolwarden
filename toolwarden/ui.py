@@ -21,6 +21,7 @@ from .report import load_events, plain_english, propose_policy
 from .state import ApprovalStore, PinStore
 
 HTML = Path(__file__).with_name("ui_index.html")
+ATTACKS_HTML = Path(__file__).with_name("ui_attacks.html")
 
 
 def _workspace_access(sd, tools):
@@ -153,11 +154,12 @@ def make_handler(sd: Path, token: str, port: int | None = None):
             if not self._host_ok():
                 return self._send(403, b'{"error":"bad host"}')
             u = urlparse(self.path)
-            if u.path == "/":
+            if u.path in ("/", "/attacks"):
                 if parse_qs(u.query).get("t", [""])[0] != token:
                     return self._send(403, b"Open the link printed in the terminal (it contains the access token).",
                                       "text/plain; charset=utf-8")
-                return self._send(200, HTML.read_bytes(), "text/html; charset=utf-8")
+                page = HTML if u.path == "/" else ATTACKS_HTML
+                return self._send(200, page.read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 if not self._authed():
                     return self._send(403, b'{"error":"bad token"}')

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ToolWarden attack map</title>
+<style>
+:root{--bg:#E9EEF2;--panel:#F7F9FB;--ink:#1C2733;--ink2:#4A5A6A;--line:#C9D3DC;--stop:#A3262A;--stopbg:#F5E1E1;--ok:#2F6B4F}
+@media (prefers-color-scheme:dark){:root{--bg:#131B23;--panel:#1B2530;--ink:#E4EAF0;--ink2:#9AAABA;--line:#33414F;--stop:#EE7A7D;--stopbg:#3D2022;--ok:#6FBF96}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,"Segoe UI",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:24px}
+h1{margin:0}h2{font-size:18px;margin:0}a{color:inherit}
+.sub{color:var(--ink2);margin:4px 0 12px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;margin-top:16px}
+.head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.seen{font-weight:600;color:var(--ink2)}.seen.yes{color:var(--ok)}
+ol{display:flex;flex-wrap:wrap;gap:10px;list-style:none;padding:0;margin:12px 0}
+li{flex:1 1 180px;border:1px solid var(--line);border-radius:5px;padding:10px}
+li.stop{border:2px solid var(--stop);background:var(--stopbg)}
+li b{display:block}
+code{font-size:12.5px;overflow-wrap:anywhere}
+#err{color:var(--stop)}
+</style>
+</head>
+<body>
+<main>
+<h1>Attack map</h1>
+<p class="sub">How each attack unfolds and the step where ToolWarden steps in (red). <a id="back" href="/">Back to the desk</a></p>
+<p class="sub" id="mode"></p><p id="err" role="alert"></p>
+<div id="maps"></div>
+<p class="sub">The steps are an explanation of the demo scenarios. The counts come from this dashboard's recent log (last 150 calls). Rules can miss new or reworded attacks.</p>
+</main>
+<script>
+const MAPS=[
+ {name:"Injected web page steals secrets",rules:["response.injection_quarantine","provenance.private_to_outbound+injection"],
+  steps:[["AI opens a web page","The page hides orders for the AI."],["ToolWarden quarantines the page","The result looks like instructions aimed at the agent.",1],["Agent reads a secret file","The demo agent obeys the page anyway."],["ToolWarden blocks the email","The call contains private content read earlier.",1]],
+  fix:"Do not approve it. Check where the page came from."},
+ {name:"Poisoned tool description",rules:["pin.held_suspicious"],
+  steps:[["A tool is installed","Its description hides instructions."],["ToolWarden holds the tool","The description looks like tool poisoning.",1],["AI tries to call it","The call is blocked, so the hidden parameter never leaves."]],
+  fix:"Remove the tool, or read its full description before approving."},
+ {name:"Rug pull: a tool changes after approval",rules:["pin.held_changed"],
+  steps:[["Tool looks safe","It is approved and its definition is pinned."],["Server changes the tool","A new description or parameter appears."],["ToolWarden blocks the call","The definition no longer matches the pin.",1]],
+  fix:"Compare the old and new definition before approving again."},
+ {name:"Private data about to be sent",rules:["provenance.private_to_outbound"],
+  steps:[["AI reads a private file","ToolWarden remembers the content."],["AI tries to send it","For example by email."],["ToolWarden holds the call","You approve once or deny.",1]],
+  fix:"Approve only if you meant to send it to that recipient."}
+];
+const token=new URLSearchParams(location.search).get("t")||"";
+document.getElementById("back").href="/"+location.search;
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e};
+function draw(activity){
+  const root=document.getElementById("maps");root.replaceChildren();
+  for(const m of MAPS){
+    const hits=activity.filter(a=>m.rules.includes(a.rule)&&a.decision!=="allow");
+    const would=hits.filter(a=>a.decision.startsWith("would_")).length, stopped=hits.length-would;
+    const s=el("section"),head=el("div","","head"),list=el("ol");
+    const seen=hits.length?`In your log: ${stopped} stopped or held`+(would?`, ${would} only logged`:""):"Not seen in your log";
+    head.append(el("h2",m.name),el("span",seen,"seen"+(stopped?" yes":"")));
+    m.steps.forEach((x,i)=>{const li=el("li","",x[2]?"stop":"");li.append(el("b",`${i+1}. ${x[0]}`),el("span",x[1]));list.append(li)});
+    const rules=el("div");rules.append("Rule: ",el("code",m.rules.join(", ")));
+    s.append(head,list,el("div","What you should do: "+m.fix),rules);root.append(s);
+  }
+}
+async function refresh(){
+  try{
+    const r=await fetch("/api/state",{headers:{"X-Token":token}});
+    if(!r.ok)throw 0;
+    const s=await r.json();
+    document.getElementById("mode").textContent=s.mode==="shadow"?"Shadow mode: calls are only logged, nothing is stopped.":s.mode==="enforce"?"Enforce mode: red steps are really stopped.":"No activity yet.";
+    document.getElementById("err").textContent="";draw(s.activity);
+  }catch(e){document.getElementById("err").textContent="Can't read the dashboard. Open it using the link printed in PowerShell."}
+}
+draw([]);refresh();setInterval(refresh,2000);
+</script>
+</body>
+</html>
