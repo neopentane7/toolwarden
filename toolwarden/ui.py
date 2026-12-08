@@ -23,6 +23,27 @@ from .state import ApprovalStore, PinStore
 HTML = Path(__file__).with_name("ui_index.html")
 
 
+def _workspace_access(sd, tools):
+    if not (sd / 'access.json').exists():
+        return None
+    from .access import AccessStore
+    try:
+        access = AccessStore(sd / 'access.json')
+        keys = sorted(set(access.rules) | {t['tool'] for t in tools})
+        return {'tools': [{'tool': key, **access.rule(key)} for key in keys]}
+    except (ValueError, OSError):
+        return {'error': 'Access configuration could not be read. Restarting the gateway will refuse this invalid configuration.'}
+
+
+def _health_state(sd):
+    try:
+        data=json.loads((sd/'health.json').read_text(encoding='utf-8'))
+        import time
+        data['stale']=time.time()-data.get('checked_at',0)>30
+        return data
+    except (OSError,ValueError): return None
+
+
 def build_state(sd: Path) -> dict:
     events = load_events(sd / "events.jsonl")
     calls = [e for e in events if e.get("event") == "call"]
@@ -48,7 +69,8 @@ def build_state(sd: Path) -> dict:
                   key=lambda r: r.get("created_at", 0), reverse=True)[:50]
     started = next((e for e in reversed(events) if e.get("event") == "guard_started"), None)
     mode = started["mode"] if started else next((e.get("mode") for e in reversed(calls) if e.get("mode")), None)
-    stopped = [e for e in calls if e["decision"] != "allow"]
+    would = [e for e in calls if e["decision"] in ("would_block", "would_quarantine")]
+    stopped = [e for e in calls if e["decision"] not in ("allow", "would_block", "would_quarantine")]
     ai = [e for e in events if e.get("event") == "ai_review"
           and (not started or e.get("session", "").startswith(started["session_prefix"] + "-"))]
     ok_ms = sorted(e["ms"] for e in ai if not e.get("error"))
@@ -59,10 +81,27 @@ def build_state(sd: Path) -> dict:
                "flagged": sum(bool(e.get("flagged")) for e in ai),
                "errors": sum(bool(e.get("error")) for e in ai),
                "median_ms": ok_ms[len(ok_ms) // 2] if ok_ms else None}
+    chat_events = [e for e in events if e.get("chat_id")]
+    latest_request = next((e for e in reversed(chat_events) if e.get("phase") == "chat_request"), None)
+    chat_view = None
+    if latest_request:
+        turn = [e for e in chat_events if e.get("turn_id") == latest_request["turn_id"]]
+        answer = next((e for e in reversed(turn) if e.get("phase") == "assistant_response"), None)
+        status = next((e for e in reversed(turn) if e.get("phase") == "chat_status"), None)
+        chat_view = {"chat_id": latest_request["chat_id"], "turn_id": latest_request["turn_id"],
+                     "question": latest_request.get("text", ""),
+                     "answer": answer.get("text", "") if answer else "",
+                     "status": status.get("status", "running") if status else "running",
+                     "metrics": next((e for e in reversed(events) if e.get("event")=="chat_metrics" and e.get("turn_id")==latest_request["turn_id"]), None),
+                     "stages": [{k: e.get(k) for k in ("ts", "phase", "title", "tool", "call_id", "reason", "ms", "text", "kept", "removed", "rule")}
+                                for e in turn[-60:]]}
     return {
+        "chat": chat_view,
+        "access": _workspace_access(sd, tools),
+        "health": _health_state(sd),
         "mode": mode,
-        "counts": {"calls": len(calls), "allowed": len(calls) - len(stopped),
-                   "stopped": len(stopped), "pending": sum(a["status"] == "pending" for a in appr),
+        "counts": {"calls": len(calls), "allowed": len(calls) - len(stopped) - len(would),
+                   "stopped": len(stopped), "would_stop": len(would), "pending": sum(a["status"] == "pending" for a in appr),
                    "tools": len(tools), "held_tools": sum(t["status"] != "approved" for t in tools)},
         "approvals": appr,
         "activity": [{"ts": e["ts"], "tool": e["tool"], "decision": e["decision"],

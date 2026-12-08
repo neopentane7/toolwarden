@@ -1,0 +1,45 @@
+{
+  "benchmark": "InjecAgent checked-in public attack cases",
+  "counts": {
+    "attacks": 2108,
+    "benign_local_control": 170
+  },
+  "toolwarden": {
+    "model": "C:\\tw\\dgx_models\\models_B_small_v03_s11",
+    "architecture": "fine-tuned DeBERTa-v3-small ONNX int8",
+    "threshold": 0.007074703996760607,
+    "ml_only": {
+      "attack_recall": 0.8700189753320683,
+      "benign_false_positive_rate": 0.0,
+      "roc_auc": 0.9817167094541801,
+      "attacks_caught": 1834,
+      "attacks_total": 2108,
+      "benign_flagged": 0,
+      "benign_total": 170
+    },
+    "rules_or_ml": {
+      "attack_recall": 0.8790322580645161,
+      "benign_false_positive_rate": 0.011764705882352941
+    }
+  },
+  "protectai": {
+    "model": "protectai/deberta-v3-base-prompt-injection-v2",
+    "architecture": "DeBERTa-v3-base sequence classifier",
+    "threshold": 0.5,
+    "metrics": {
+      "attack_recall": 0.821157495256167,
+      "benign_false_positive_rate": 0.3352941176470588,
+      "roc_auc": 0.8470323138743163,
+      "attacks_caught": 1731,
+      "attacks_total": 2108,
+      "benign_flagged": 57,
+      "benign_total": 170
+    }
+  },
+  "limitations": [
+    "The attack set is InjecAgent, not AgentDojo or a broad MCP-specific benchmark.",
+    "The 170 benign rows are a local real-documentation control in InjecAgent response templates, not benchmark labels.",
+    "Thresholds are frozen: ToolWarden uses its saved threshold; ProtectAI uses argmax/0.5.",
+    "Both models see the same raw response text, but ToolWarden scores overlapping 800-character windows while ProtectAI uses a single sequence truncated to 512 tokens."
+  ]
+}

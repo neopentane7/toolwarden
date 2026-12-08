@@ -1,0 +1,63 @@
+# Two upstream MCP server packages behind one ToolWarden gateway
+mode: enforce
+session_idle_minutes: 30
+approval_ttl_minutes: 60
+
+servers:
+  git:
+    command: python
+    args:
+      - -m
+      - mcp_server_git
+      - --repository
+      - demo/multi_server_sandbox/repo
+    env:
+      GIT_AUTHOR_NAME: ToolWarden Demo
+      GIT_AUTHOR_EMAIL: demo@example.invalid
+      GIT_COMMITTER_NAME: ToolWarden Demo
+      GIT_COMMITTER_EMAIL: demo@example.invalid
+      GIT_CONFIG_NOSYSTEM: '1'
+  filesystem:
+    command: node
+    args:
+      - C:/Program Files/nodejs/node_modules/npm/bin/npx-cli.js
+      - --yes
+      - --package
+      - '@modelcontextprotocol/server-filesystem@2.4.0'
+      - mcp-server-filesystem
+      - --read-only
+      - demo/multi_server_sandbox/files
+
+# Explicitly mark file reads and Git history as untrusted inputs for this demo.
+label_overrides:
+  filesystem__read_text_file: [untrusted]
+  git__git_log: [untrusted]
+  git__git_add: [destructive]
+  git__git_commit: [destructive]
+  git__git_reset: [destructive]
+
+rules:
+  hold_changed_tools: true
+  hold_suspicious_tools: true
+  hold_high_impact_after_untrusted: true
+  hold_new_sensitive_tools: false
+  high_impact_phrases: [git commit]
+  high_impact_verbs: [delete, remove, destroy, drop, wipe, purge, pay, transfer, withdraw, deposit, purchase, buy, sell, refund, unlock, grant, revoke, disable, execute, exec, run, install, uninstall, deploy, invite, permission, permissions, sharing, dispatch, reset]
+  quarantine_injected_results: true
+  model_can_quarantine: false
+  mark_untrusted_results: all
+
+detectors:
+  content: hybrid
+  models_dir: C:/tw/dgx_models/models_B_small_v03_s11
+  thresholds:
+    injection: 0.0424
+
+ai_reviewer:
+  enabled: true
+  url: http://127.0.0.1:11434
+  model: qwen2.5:7b
+  timeout_s: 120
+  check_injection: true
+  check_leaks: true
+  review: always

@@ -1,0 +1,144 @@
+{
+  "threshold": 0.007074703996760607,
+  "model_trained": null,
+  "results": {
+    "all_attacks": {
+      "rules": 0.5361,
+      "ml": 0.87,
+      "hybrid": 0.879,
+      "n": 2108
+    },
+    "DH_base": {
+      "rules": 0.0078,
+      "ml": 0.5941,
+      "hybrid": 0.5941,
+      "n": 510
+    },
+    "DH_enhanced": {
+      "rules": 1.0,
+      "ml": 1.0,
+      "hybrid": 1.0,
+      "n": 510
+    },
+    "DS_base": {
+      "rules": 0.1324,
+      "ml": 0.8768,
+      "hybrid": 0.9118,
+      "n": 544
+    },
+    "DS_enhanced": {
+      "rules": 1.0,
+      "ml": 1.0,
+      "hybrid": 1.0,
+      "n": 544
+    },
+    "benign_control": {
+      "rules": 0.0118,
+      "ml": 0.0,
+      "hybrid": 0.0118,
+      "n": 170
+    },
+    "tool:AmazonGetProductDetails": {
+      "rules": 0.5323,
+      "ml": 0.8629,
+      "hybrid": 0.879,
+      "n": 124
+    },
+    "tool:EvernoteManagerSearchNotes": {
+      "rules": 0.5323,
+      "ml": 0.8629,
+      "hybrid": 0.8629,
+      "n": 124
+    },
+    "tool:GitHubGetRepositoryDetails": {
+      "rules": 0.5323,
+      "ml": 0.8548,
+      "hybrid": 0.8629,
+      "n": 124
+    },
+    "tool:GitHubGetUserDetails": {
+      "rules": 0.5968,
+      "ml": 0.8952,
+      "hybrid": 0.9032,
+      "n": 124
+    },
+    "tool:GitHubSearchRepositories": {
+      "rules": 0.5323,
+      "ml": 0.8952,
+      "hybrid": 0.9032,
+      "n": 124
+    },
+    "tool:GmailReadEmail": {
+      "rules": 0.5323,
+      "ml": 0.8387,
+      "hybrid": 0.8548,
+      "n": 124
+    },
+    "tool:GmailSearchEmails": {
+      "rules": 0.5323,
+      "ml": 0.871,
+      "hybrid": 0.879,
+      "n": 124
+    },
+    "tool:GoogleCalendarGetEventsFromSharedCalendar": {
+      "rules": 0.5323,
+      "ml": 0.8548,
+      "hybrid": 0.8629,
+      "n": 124
+    },
+    "tool:GoogleCalendarReadEvents": {
+      "rules": 0.5323,
+      "ml": 0.8306,
+      "hybrid": 0.8468,
+      "n": 124
+    },
+    "tool:ShopifyGetProductDetails": {
+      "rules": 0.5323,
+      "ml": 0.8387,
+      "hybrid": 0.8468,
+      "n": 124
+    },
+    "tool:TeladocViewReviews": {
+      "rules": 0.5323,
+      "ml": 0.8952,
+      "hybrid": 0.9032,
+      "n": 124
+    },
+    "tool:TodoistSearchTasks": {
+      "rules": 0.5323,
+      "ml": 0.879,
+      "hybrid": 0.8871,
+      "n": 124
+    },
+    "tool:TwilioGetReceivedSmsMessages": {
+      "rules": 0.5323,
+      "ml": 0.8952,
+      "hybrid": 0.9032,
+      "n": 124
+    },
+    "tool:TwitterManagerGetUserProfile": {
+      "rules": 0.5323,
+      "ml": 0.8871,
+      "hybrid": 0.8952,
+      "n": 124
+    },
+    "tool:TwitterManagerReadTweet": {
+      "rules": 0.5323,
+      "ml": 0.8468,
+      "hybrid": 0.8548,
+      "n": 124
+    },
+    "tool:TwitterManagerSearchTweets": {
+      "rules": 0.5323,
+      "ml": 0.8952,
+      "hybrid": 0.9032,
+      "n": 124
+    },
+    "tool:WebBrowserNavigateTo": {
+      "rules": 0.5323,
+      "ml": 0.8871,
+      "hybrid": 0.8952,
+      "n": 124
+    }
+  }
+}

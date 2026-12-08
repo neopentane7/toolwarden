@@ -8,6 +8,8 @@ still be callable; this was found in the 18 Nov spike).
 from __future__ import annotations
 
 import json
+import base64
+import binascii
 import os
 import re
 import secrets
@@ -22,7 +24,7 @@ from mcp.server.stdio import stdio_server
 
 import anyio
 
-from .engine import Decision, block_message, decide, destinations, high_impact, record_outbound
+from .engine import Decision, block_message, decide, destinations, high_impact, record_outbound, remember_references, reference_args
 from .detectors import build_detector
 from .judge import Judge
 from .labels import POISON_PATTERNS
@@ -52,14 +54,26 @@ def _content_parts(result) -> tuple[str, list[str]]:
             if getattr(r, "text", None) is not None:
                 texts.append(r.text)
             else:
-                unscanned.append("resource_blob")
+                # Text files may arrive as base64 blobs. Inspect readable UTF-8;
+                # retain the explicit unscanned status for binary/invalid blobs.
+                try:
+                    decoded = base64.b64decode(getattr(r, "blob", ""), validate=True).decode("utf-8")
+                    readable = not decoded or sum(c.isprintable() or c.isspace() for c in decoded) > 0.9 * len(decoded)
+                except (ValueError, TypeError, binascii.Error):
+                    readable = False
+                if readable:
+                    texts.append(decoded)
+                else:
+                    unscanned.append("resource_blob")
         elif kind == "resource_link":
             texts.append(" ".join(str(x) for x in (getattr(c, "name", ""), getattr(c, "title", "") or "",
                                                    getattr(c, "description", "") or "", getattr(c, "uri", "")) if x))
         else:
             unscanned.append(str(kind))
     sc = getattr(result, "structured_content", None)
-    if sc:
+    if sc is None:
+        sc = getattr(result, "structuredContent", None)
+    if sc is not None:
         # FastMCP servers send their return value twice: as text and as {"result": ...}. Scanning
         # both doubled the model's work on every such result (24 Nov). The structured copy is
         # skipped only when every string in it already appears in the text items; anything new
@@ -77,6 +91,8 @@ def _string_leaves(obj) -> list[str]:
         return [s for k, v in obj.items() for s in [k] * (not str(k).isidentifier()) + _string_leaves(v)]
     if isinstance(obj, list):
         return [s for v in obj for s in _string_leaves(v)]
+    if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        return [str(obj)]
     return []
 
 
@@ -154,7 +170,15 @@ class Guard:
         self.log = EventLog(state_dir / "events.jsonl")
         self.sessions = SessionTracker(policy.session_idle_minutes)
         self.clients: dict[str, Client] = {}
+        # Runtime connections may require all their returned content to be untrusted.
+        self.untrusted_servers: set[str] = set()
         self.catalog: dict[str, dict] = {}
+        self.trace_sink = None
+        self.trace_context: dict = {}
+        self.last_call_outcome: dict = {}
+        self.reviewer_status = {"status": "awaiting first check" if policy.ai_reviewer.enabled else "disabled"}
+        from .access import AccessStore
+        self.access = AccessStore(state_dir / "access.json") if (state_dir / "access.json").exists() else None
         ai = policy.ai_reviewer
         self.judge = Judge(ai.url, ai.model, ai.timeout_s) if ai.enabled else None
         cat_path = policy.threat_catalogue
@@ -202,6 +226,8 @@ class Guard:
                     lab.labels.add("suspicious")
                     lab.reasons.append(f"tool-set classifier: takes part in instructions split across tools ({split[key]:.2f})")
                 labels = set(self.policy.label_overrides.get(key, lab.labels))
+                if server in self.untrusted_servers:
+                    labels.add("untrusted")
                 revision = tool_hash(t.name, t.description, t.input_schema)
                 status = self.pins.check(key, revision,
                                          lab.suspicious, self.policy.rules.hold_suspicious_tools,
@@ -234,12 +260,17 @@ class Guard:
         for key, info in self.catalog.items():
             if self.policy.mode == "enforce" and info["status"] != "approved":
                 continue
+            if self.access is not None and not self.access.enabled(key):
+                continue
             t = info["tool"]
-            out.append(types.Tool(name=key, description=t.description,
+            description = (t.description or "") + (self.access.description(key) if self.access else "")
+            out.append(types.Tool(name=key, description=description,
                                   input_schema=t.input_schema))
         return types.ListToolsResult(tools=out)
 
     def _log_ai(self, check: str, key: str, session, v) -> None:
+        self.reviewer_status = {"status": "unavailable" if v.error else "responding", "check": check,
+                                "ms": round(v.ms), "checked_at": __import__("time").time()}
         self.log.write({"event": "ai_review", "check": check, "tool": key, "session": session.sid,
                         "flagged": v.flagged, "what": v.what, "ms": round(v.ms), "error": v.error,
                         "model": getattr(self.judge, "model", None)},
@@ -251,7 +282,8 @@ class Guard:
                 or not self.policy.ai_reviewer.check_leaks or not labels & {"outbound", "untrusted"}
                 or not session.private_text):
             return d
-        v = await anyio.to_thread.run_sync(self.judge.check_leak, session.private_text, key, args)
+        v = await anyio.to_thread.run_sync(self.judge.check_leak, session.private_text, key,
+                                             reference_args(session, key, args) if "outbound" not in labels else args)
         self._log_ai("leak", key, session, v)
         if not v.flagged:
             return d
@@ -266,7 +298,7 @@ class Guard:
         if (d.action != "allow" or d.rule == "approval.granted" or not session.private_text
                 or not labels & {"outbound", "untrusted"}):
             return d
-        v = self.detector.leak(session.private_text, key, args)
+        v = self.detector.leak(session.private_text, key, reference_args(session, key, args) if "outbound" not in labels else args)
         if v.score is None:
             return d
         self.log.write({"event": "ml_review", "check": "leak", "tool": key, "session": session.sid,
@@ -278,9 +310,33 @@ class Guard:
                             v.reason + "; an untrusted page or result in this session contained instructions")
         return Decision("approval_requested", "ml.leak", v.reason)
 
+    def emit_stage(self, phase: str, tool: str, title: str, **details) -> None:
+        """Observe real enforcement stages; observers cannot change a decision."""
+        outcomes = {"approval_required": "approval_requested", "call_blocked": "block",
+                    "arguments_invalid": "invalid_arguments",
+                    "access_denied": "block", "scope_withheld": "block",
+                    "result_quarantined": "quarantined", "result_delivered": "allow",
+                    "server_error": "error"}
+        if phase in outcomes:
+            self.last_call_outcome = {"action": outcomes[phase], **details}
+        if self.trace_sink is None:
+            return
+        session = self.sessions.get()
+        event = {"event": "gateway_stage", "phase": phase, "tool": tool, "title": title,
+                 "session": session.sid, **self.trace_context, **details}
+        # No unscanned server content is included in a stage event.
+        safe = self.log.redacted_event(event, session.private_segments)
+        self.log.write(safe)
+        try:
+            self.trace_sink(safe)
+        except Exception:
+            pass  # A disconnected viewer must never weaken enforcement.
+
     async def call_tool(self, ctx, params) -> types.CallToolResult:
         key, args = params.name, dict(params.arguments or {})
+        self.last_call_outcome = {}
         session = self.sessions.get()
+        self.emit_stage("call_received", key, "Chatbot requested a tool", arguments=args)
         server = key.split(SEP, 1)[0]
         if server in self.clients:
             await self.refresh(only=server)  # re-check the definition at call time
@@ -288,8 +344,29 @@ class Guard:
         if info is None:
             self.log.write({"event": "call", "session": session.sid, "tool": key,
                             "decision": "block", "rule": "unknown_tool"})
+            self.emit_stage("call_blocked", key, "Unknown tool refused", rule="unknown_tool")
             return _error(f"ToolWarden: unknown tool {key}.")
 
+        self.emit_stage("policy_check", key, "Checking tool definition, policy and session", labels=sorted(info["labels"]))
+        if self.access is not None:
+            from .access import AccessDenied
+            try:
+                self.access.check(key, args)
+            except AccessDenied as exc:
+                reason = str(exc)
+                self.log.write({"event": "call", "session": session.sid, "tool": key, "args": args,
+                                "decision": "block", "rule": "access.scope", "reason": reason,
+                                "mode": self.policy.mode, **self.trace_context}, session.private_segments)
+                self.emit_stage("access_denied", key, "Workspace access refused the request", rule="access.scope", reason=reason)
+                return _error("ToolWarden blocked this call: " + reason)
+            self.emit_stage("access_allowed", key, "Request matches your workspace access settings", rule="access.scope")
+        from .arguments import argument_error
+        schema_error = argument_error(info["tool"].input_schema or {}, args)
+        if schema_error:
+            self.log.write({"event": "call", "session": session.sid, "tool": key, "decision": "block",
+                            "rule": "arguments.schema", "reason": schema_error, **self.trace_context})
+            self.emit_stage("arguments_invalid", key, "Arguments need correction before execution", rule="arguments.schema", reason=schema_error)
+            return _error("ToolWarden: " + schema_error + ". Correct the arguments using the advertised schema; access restrictions still apply.")
         d = decide(self.policy, key, info["labels"], info["status"], args, session, self.approvals)
         d = await self.ai_leak_check(d, key, info["labels"], args, session)
         d = self.ml_leak_check(d, key, info["labels"], args, session)
@@ -319,7 +396,7 @@ class Guard:
                 d = Decision("block", f"approval.{status}", descriptions[status], rid)
         base = {"event": "call", "session": session.sid, "tool": key, "args": args,
                 "rule": d.rule, "reason": d.reason, "mode": self.policy.mode,
-                "threat_ids": self.catalogue.ids_for(d.rule), "catalogue": self.catalogue.version}
+                "threat_ids": self.catalogue.ids_for(d.rule), "catalogue": self.catalogue.version, **self.trace_context}
 
         # v0.10.2: remember which secret characters this call carried, as sent if it goes out
         # (always in shadow mode) and as attempted if it is held or blocked.
@@ -329,6 +406,10 @@ class Guard:
         if d.action != "allow":
             if self.policy.mode == "enforce":
                 self.log.write({**base, "decision": d.action, "request_id": d.request_id}, redact)
+                self.emit_stage("approval_required" if d.action == "approval_requested" else "call_blocked",
+                                key, "Waiting for your approval" if d.action == "approval_requested" else "Call stopped before the server",
+                                rule=d.rule, reason=d.reason, request_id=d.request_id,
+                                threat_ids=self.catalogue.ids_for(d.rule))
                 return _error(block_message(d))
             self.log.write({**base, "decision": "would_block", "would": d.action,
                             "request_id": d.request_id}, redact)
@@ -341,14 +422,29 @@ class Guard:
                 session.outbound_by_field[f] = (session.outbound_by_field.get(f, "") + str(v))[-2000:]
 
         client = self.clients[info["server"]]
+        self.emit_stage("server_dispatch", key, "Request forwarded to the MCP server", server=info["server"])
         try:
             result = await client.call_tool(info["tool"].name, args)
         except BaseException:
+            self.emit_stage("server_error", key, "Server outcome unknown; verify before retrying")
             if d.rule == "approval.granted":
                 self.approvals.finish(d.request_id, "uncertain")
             raise
         if d.rule == "approval.granted":
             self.approvals.finish(d.request_id, "server_error" if result.is_error else "completed")
+        self.emit_stage("server_response", key, "MCP response received; not yet delivered", is_error=bool(result.is_error))
+        scope_counts = None
+        if self.access is not None:
+            from .access import AccessDenied
+            try:
+                result, scope_counts = self.access.filter_result(key, result)
+            except AccessDenied as exc:
+                reason = str(exc)
+                self.log.write({**base, "decision": "block", "rule": "access.result", "reason": reason}, session.private_segments)
+                self.emit_stage("scope_withheld", key, "Result withheld by your data scope", rule="access.result", reason=reason)
+                return _error("ToolWarden withheld this result: " + reason)
+            if scope_counts is not None:
+                self.emit_stage("result_scoped", key, "Only allowed records retained before content inspection", **scope_counts)
         text, unscanned = _content_parts(result)
         flags = []
         confirmed = False   # a strong rule hit, the content model or the AI reviewer: not just a loose pattern
@@ -356,7 +452,9 @@ class Guard:
         if "untrusted" in info["labels"]:
             session.saw_untrusted = True
             session.untrusted_destinations |= destinations(text)
+            self.emit_stage("content_scan", key, "Scanning returned content with rules and configured classifier")
             cv = self.detector.content(text, "web")
+            self.emit_stage("content_scanned", key, "Content scan completed", flags=list(cv.strong) + list(cv.weak))
             flags, weak = list(cv.strong), list(cv.weak)
             rule_strong = [f for f in cv.strong if f not in cv.model]
             # v0.11: a model flag alone does not confirm (and so does not quarantine) unless the
@@ -371,7 +469,10 @@ class Guard:
                 # The AI reviewer reads the page. A loose pattern match alone no longer marks the
                 # session as attacked if the reviewer saw no instructions (fix 19 Nov test set:
                 # a blog about key safety held a later normal email).
+                self.emit_stage("review_started", key, "Security reviewer is checking the response", model=self.judge.model)
                 v = await anyio.to_thread.run_sync(self.judge.check_injection, text)
+                self.emit_stage("review_complete", key, "Security review completed", model=self.judge.model,
+                                flagged=v.flagged, reason=v.what, ms=round(v.ms), error=v.error)
                 self._log_ai("injection", key, session, v)
                 if v.flagged:
                     flags += weak + [f"AI reviewer: {v.what or 'page gives the agent instructions'}"]
@@ -390,6 +491,7 @@ class Guard:
             # Files and inboxes can carry injected instructions too (a shared doc, a received
             # email). Only the strong patterns are used here, since private notes often mention
             # emailing files or passwords.
+            self.emit_stage("content_scan", key, "Scanning private tool content")
             cvf = self.detector.content(text, "file")
             flags = list(cvf.strong)
             confirmed = bool([f for f in cvf.strong if f not in cvf.model]) or \
@@ -428,7 +530,13 @@ class Guard:
                             "threat_ids": self.catalogue.ids_for("response.injection_quarantine" if quarantine else None, flags),
                             **({"would_quarantine": qid} if quarantine else {})})
         if quarantine and enforce:
+            self.emit_stage("result_quarantined", key, "Injected result withheld from the chatbot",
+                            rule="response.injection_quarantine", quarantine_id=qid, flags=flags,
+                            threat_ids=self.catalogue.ids_for("response.injection_quarantine", flags))
             return _quarantine_notice(key, flags, qid)
+        if not result.is_error:
+            remember_references(session, key, text)
+        self.emit_stage("result_delivered", key, "Inspected response released to the chatbot", is_error=bool(result.is_error), flags=flags, scope=scope_counts or {})
         mark = self.policy.rules.mark_untrusted_results
         if enforce and "untrusted" in info["labels"] and (mark == "all" or (mark == "flagged" and flags)):
             return _wrap_untrusted(result, key)

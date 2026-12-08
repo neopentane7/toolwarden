@@ -127,7 +127,8 @@ class ApprovalStore:
         if not rec:
             return None
         if rec["status"] in ("pending", "approved", "denied"):
-            if time.time() > rec.get("expires_at", rec.get("decided_at", rec["created_at"]) + self.ttl):
+            ttl = rec.get("ttl", rec.get("ttl_s", self.ttl))
+            if time.time() > rec.get("expires_at", rec.get("decided_at", rec["created_at"]) + ttl):
                 return "expired"
         return rec["status"]
 
@@ -175,7 +176,7 @@ class ApprovalStore:
             data = self._load()
             if rid not in data or self.record_status(data[rid]) == "expired":
                 data[rid] = {"status": "pending", "tool": tool_key, "rule": rule, "session": session,
-                             "preview": preview, "created_at": time.time()}
+                             "preview": preview, "created_at": time.time(), "ttl": self.ttl}
                 _write_json(self.path, data)
 
     def decide(self, rid: str, approve: bool) -> bool:
@@ -185,8 +186,8 @@ class ApprovalStore:
                 return False
             now = time.time()
             data[rid].update(status="approved" if approve else "denied", decided_at=now)
-            if "ttl" in data[rid]:
-                data[rid]["expires_at"] = now + data[rid]["ttl"]
+            ttl = data[rid].get("ttl", data[rid].get("ttl_s", self.ttl))
+            data[rid]["expires_at"] = now + ttl
             _write_json(self.path, data)
             return True
 
@@ -208,6 +209,7 @@ class Session:
     private_text: str = ""  # raw private results, for the AI reviewer (judge.focus picks lines)
     # Text already sent out per "tool:field", to catch secrets split across several calls.
     outbound_by_field: dict[str, str] = field(default_factory=dict)
+    issued_references: dict[str, set[str]] = field(default_factory=dict)
     # v0.10.2: per secret (letters and digits only), which character positions actually left
     # ("sent") and which were only attempted by a call that was held or blocked ("attempted").
     disclosure: dict[str, dict[str, set[int]]] = field(default_factory=dict)
@@ -256,15 +258,43 @@ class EventLog:
     def __init__(self, path: Path):
         self.path = path
 
+    CONTROL_FIELDS = frozenset({"event", "phase", "decision", "rule", "mode", "status", "session",
+        "session_prefix", "chat_id", "turn_id", "call_id", "request_id", "tool", "server", "model",
+        "check", "threat_ids", "catalogue", "ts", "seq"})
+
     @staticmethod
     def redacted_json(value, redact: set[str]) -> str:
-        line = json.dumps(value, default=str)
-        for seg in sorted(redact, key=len, reverse=True):
-            line = line.replace(json.dumps(seg)[1:-1], "[REDACTED]")
-        return line
+        segments = sorted((s for s in redact if s), key=len, reverse=True)
+        def text(raw):
+            for segment in segments:
+                raw = raw.replace(segment, "[REDACTED]")
+            return raw
+        def mask(item):
+            if isinstance(item, dict):
+                return {text(str(k)): mask(v) for k, v in item.items()}
+            if isinstance(item, (list, tuple)):
+                return [mask(v) for v in item]
+            if isinstance(item, str):
+                return text(item)
+            if item is None or isinstance(item, bool):
+                return item
+            if isinstance(item, (int, float)):
+                original = str(item)
+                hidden = text(original)
+                return hidden if hidden != original else item
+            return text(str(item))
+        return json.dumps(mask(value), default=str)
+
+    @classmethod
+    def redacted_event(cls, event: dict, redact: set[str]) -> dict:
+        # Root protocol metadata is produced by the gateway, never by an MCP
+        # result. Keep it usable even if a private document contains its words.
+        # Nested args/details remain fully redacted, including identically named keys.
+        return {key: value if key in cls.CONTROL_FIELDS else
+                json.loads(cls.redacted_json(value, redact)) for key, value in event.items()}
 
     def write(self, event: dict, redact: set[str] = frozenset()) -> None:
         event = {"ts": round(time.time(), 3), **event}
-        line = self.redacted_json(event, redact)
+        line = json.dumps(self.redacted_event(event, redact), default=str)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")

@@ -1,10 +1,18 @@
 # ToolWarden (working name)
 
+## General-purpose MCP chat workspace
+
+Manually connect a local stdio or remote HTTP MCP server, sign in when required, review its discovered tools, grant tool and data access, and ask the local Qwen chatbot to work with selected sources. Guided resource/record selection, model readiness, schema validation and bounded read recovery are included. ToolWarden enforces grants at the gateway and shows the real request path, record filtering, security checks, approvals and final response in the dashboard. New tools start blocked; the invented sample inbox is optional. See [the workspace guide](demo/WORKSPACE_CHAT.md). The older presentation walkthrough remains in [the chat demo guide](demo/CHAT_DEMO.md).
+
+
 A local security proxy for MCP agents. It sits between an AI app (Claude Desktop, Cursor,
 VS Code) and the MCP tool servers it uses, watches what tools do, and stops poisoned tools and
 data leaks. It is built to **learn first** (shadow mode: log only) and **then enforce**.
 
-Status: early prototype (about 25% of the 10-day plan). Not for real data yet.
+Status: research prototype. Intended for local experiments and disposable demonstrations;
+it is not a production security guarantee. Known release work is tracked in
+[the research backlog](docs/RESEARCH_BACKLOG.md). The latest security fixes are described
+in [the reconciliation note](docs/SECURITY_RECONCILIATION.md).
 
 ## What works now
 
@@ -29,7 +37,7 @@ Status: early prototype (about 25% of the 10-day plan). Not for real data yet.
 | Fresh end-to-end test set (`demo/testset`): 22 cases through the real guard, rules and AI reviewer, viewable in the dashboard | Done |
 | Phase 2 detector interface: rules, ML or hybrid per task, chosen in the policy; models are plain JSON | Done |
 | Research pipeline: synthetic data generator (4 tasks, family-held-out splits) and Stage 1 baseline trainer | Done (smoke-tested on synthetic data only) |
-| Tests | 50 passing |
+| Tests | 183 passing in the 8 December 2026 clean-environment verification; includes optional research dependencies and Node-based dashboard checks |
 
 ## Fixes from the 19 Nov audit
 
@@ -69,7 +77,7 @@ servers), metrics on latency and prompts across many runs, README threat model.
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q                         # 21 tests
+python -m pytest -q tests                   # optional ML tests require requirements-research.txt
 python demo/run_scenarios.py --mode enforce # attacks blocked, benign allowed
 python demo/run_scenarios.py --mode shadow  # nothing blocked; shadow report + proposed policy
 ```

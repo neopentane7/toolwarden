@@ -139,6 +139,7 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
   .tally{gap:18px}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.chat-live{margin-top:24px;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:20px}.chat-live[hidden]{display:none}.chat-live .chat-columns{display:grid;grid-template-columns:1fr 1fr;gap:24px}.chat-live pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.7 var(--sans);margin:8px 0;background:var(--bg);padding:12px;border-radius:5px;max-height:230px;overflow:auto}.chat-events{max-height:300px;overflow:auto;margin-top:15px}.chat-stage{display:grid;grid-template-columns:70px 1fr;gap:12px;padding:8px 0;border-top:1px solid var(--line-2);font-size:13px}.chat-stage time{color:var(--ink-2)}.chat-stage small{display:block;color:var(--ink-2);margin-top:3px;overflow-wrap:anywhere}@media(max-width:720px){.chat-live .chat-columns{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -154,8 +155,15 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
     </div>
     <div class="tally" id="tally"></div>
   </header>
-  <div class="err" id="err" role="alert"></div>
+  <div class="err" id="err" role="alert"></div><p id="runtime-health" class="sub" role="status"></p>
 
+  <section class="chat-live" id="chat-live" hidden aria-labelledby="chat-heading">
+    <h2 id="chat-heading">Live conversation and gateway trace</h2>
+    <p class="sub" id="chat-context"></p>
+    <div class="chat-columns"><div><strong>User request</strong><pre id="chat-question"></pre></div><div><strong>Response returned to chat</strong><pre id="chat-answer">Waiting for the assistant…</pre></div></div>
+    <details open><summary>Correlated request timeline</summary><div class="chat-events" id="chat-events"></div></details>
+  </section>
+  <section class="chat-live" id="workspace-access" hidden><h2>Workspace access settings</h2><p class="sub">Explicit tool permissions and data restrictions. Action approval does not override them.</p><div id="workspace-access-list"></div></section>
   <div class="desk">
     <section aria-labelledby="q-h">
       <h2 id="q-h">Waiting for you</h2>
@@ -215,10 +223,11 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
     return inj ? base + " A page in this session contained instructions, so it was refused outright." : base;
   };
   const VERDICT = {
+    quarantined: ["block", "Quarantined"], would_quarantine: ["would", "Would quarantine"],
     allow: ["allow", "Allowed"], approval_requested: ["held", "Held"],
     block: ["block", "Blocked"], would_block: ["would", "Would stop"],
   };
-  const LABELS = {private:"reads private data", untrusted:"reads the web", outbound:"sends data out",
+  const LABELS = {private:"reads private data", untrusted:"untrusted content", outbound:"sends data out",
                   destructive:"changes or deletes", suspicious:"looks like an attack"};
   const time = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
   const ago = ts => { const m = Math.round((Date.now()/1000 - ts)/60); return m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.round(m/60) + " h ago"; };
@@ -231,7 +240,19 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
   }
   function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("on"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("on"), 2600); }
 
+  function renderChat(s) {
+    const chat = s.chat;
+    $("chat-live").hidden = !chat;
+    if (!chat) return;
+    $("chat-context").textContent = `Request ${chat.turn_id} · ${chat.status} · recorded excerpts are redacted`+(chat.metrics?` · ${(chat.metrics.latency_ms/1000).toFixed(1)}s · ${chat.metrics.tool_attempts} tool attempts · ${chat.metrics.input_tokens}/${chat.metrics.output_tokens} input/output tokens`:"");
+    $("chat-question").textContent = chat.question;
+    $("chat-answer").textContent = chat.answer || (chat.status === "waiting_approval" ? "Paused for your decision below." : "Waiting for the assistant…");
+    $("chat-events").innerHTML = chat.stages.map(e => `<div class="chat-stage"><time>${esc(time(e.ts))}</time><div>${esc(e.title || e.phase)}${e.tool ? `<small>${esc(e.tool)}</small>` : ""}${e.reason ? `<small>${esc(e.reason)}</small>` : ""}${e.ms ? `<small>${esc(e.ms)} ms</small>` : ""}${e.kept!==null&&e.kept!==undefined?`<small>${esc(e.kept)} records retained · ${esc(e.removed)} excluded before model access</small>`:""}${e.rule?`<small>Rule: ${esc(e.rule)}</small>`:""}</div></div>`).join("");
+  }
+
   function renderHeader(s) {
+    const h=s.health;
+    $('runtime-health').textContent=h?`Chat: ${h.chat?.status} · Detectors: ${h.detectors?.status} (${h.detectors?.loaded?.join(', ')||'rules'}) · Reviewer: ${h.reviewer?.status}${h.stale?' · readiness snapshot is stale':''}`:'Readiness has not been checked.';
     const m = $("mode");
     m.className = "mode " + (s.mode || "");
     m.querySelector("span").textContent = s.mode === "enforce" ? "Enforce mode: risky calls are stopped"
@@ -239,12 +260,12 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
     const ai = s.ai || {};
     $("ai").textContent = `AI reviewer${ai.model ? " · " + ai.model : ""} · ${ai.status || "unknown"}${ai.checks ? " · " + ai.checks + " checks" : ""}`;
     const c = s.counts;
-    $("tally").innerHTML = [
-      [c.calls, "tool calls"], [c.allowed, "allowed"],
-      [c.stopped, s.mode === "shadow" ? "would stop" : "stopped", c.stopped ? "bad" : ""],
-      [c.pending, "waiting for you", c.pending ? "warn" : ""],
-      [c.held_tools, "tools held", c.held_tools ? "bad" : ""],
-    ].map(([n, l, k]) => `<div class="${k||""}"><b>${n}</b><span>${l}</span></div>`).join("");
+    const tiles = [[c.calls, "tool calls"], [c.allowed, "allowed"]];
+    if (s.mode === "shadow" || c.would_stop) tiles.push([c.would_stop || 0, "would stop", c.would_stop ? "bad" : ""]);
+    if (s.mode !== "shadow" || c.stopped) tiles.push([c.stopped, "stopped", c.stopped ? "bad" : ""]);
+    tiles.push([c.pending, "waiting for you", c.pending ? "warn" : ""],
+               [c.held_tools, "tools held", c.held_tools ? "bad" : ""]);
+    $("tally").innerHTML = tiles.map(([n, l, k]) => `<div class="${k||""}"><b>${n}</b><span>${l}</span></div>`).join("");
   }
 
   function renderQueue(s) {
@@ -317,6 +338,11 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
     }).join("") : `<tr><td colspan="4" style="color:var(--ink-2)">No tools seen yet. They appear when your AI app connects.</td></tr>`;
   }
 
+  function renderAccess(s) {
+    $('workspace-access').hidden=!s.access;
+    if(!s.access)return;
+    $('workspace-access-list').innerHTML=s.access.error?esc(s.access.error):s.access.tools.map(t=>`<details><summary>${esc(t.tool)} · ${t.enabled?'Allowed':'Blocked'}</summary><pre>${esc(JSON.stringify({arguments:t.arguments,result:t.result},null,2))}</pre></details>`).join('');
+  }
   function renderPolicy(s) {
     $("policy").innerHTML = s.policy.map(l => `<li>${esc(l.replace(/^- /, ""))}</li>`).join("");
   }
@@ -328,7 +354,7 @@ td .reasons{font-size:12.5px;color:var(--ink-2);margin-top:3px}
       const key = JSON.stringify(s);
       if (key === last) return;
       last = key;
-      renderHeader(s); renderQueue(s); renderLog(s); renderTools(s); renderPolicy(s);
+      renderHeader(s); renderAccess(s); renderChat(s); renderQueue(s); renderLog(s); renderTools(s); renderPolicy(s);
     } catch (e) {
       $("err").textContent = e.message.includes("token") ? e.message : "Can't reach the dashboard server. Is `run_toolwarden.py ui` still running?";
       $("err").style.display = "block";

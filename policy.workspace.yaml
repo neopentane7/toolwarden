@@ -1,0 +1,33 @@
+# General-purpose local chat workspace
+mode: enforce
+session_idle_minutes: 30
+approval_ttl_minutes: 60
+
+# Connect sources manually from the workspace. No provider is preselected.
+servers: {}
+
+rules:
+  hold_changed_tools: true
+  hold_suspicious_tools: true
+  hold_high_impact_after_untrusted: true
+  hold_new_sensitive_tools: true
+  high_impact_phrases: [git commit]
+  high_impact_verbs: [delete, remove, destroy, drop, wipe, purge, pay, transfer, withdraw, deposit, purchase, buy, sell, refund, unlock, grant, revoke, disable, execute, exec, run, install, uninstall, deploy, invite, permission, permissions, sharing, dispatch, reset]
+  quarantine_injected_results: true
+  model_can_quarantine: false
+  mark_untrusted_results: all
+
+detectors:
+  content: hybrid
+  models_dir: C:/tw/dgx_models/models_B_small_v03_s11
+  thresholds:
+    injection: 0.0424
+
+ai_reviewer:
+  enabled: true
+  url: http://127.0.0.1:11434
+  model: qwen2.5:7b
+  timeout_s: 120
+  check_injection: true
+  check_leaks: true
+  review: always

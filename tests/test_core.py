@@ -70,14 +70,14 @@ def test_short_strings_do_not_match():
 
 
 def test_approval_expiry(tmp_path):
+    from unittest.mock import patch
     ap = ApprovalStore(tmp_path / "a.json", ttl_minutes=1)
-    ap.request("r1", "t", "rule", "p")
-    ap.decide("r1", True)
-    assert ap.status("r1") == "approved"
-    data = json.loads((tmp_path / "a.json").read_text())
-    data["r1"]["decided_at"] -= 120
-    (tmp_path / "a.json").write_text(json.dumps(data))
-    assert ap.status("r1") == "expired"
+    with patch("toolwarden.state.time.time", return_value=10000):
+        ap.request("r1", "t", "rule", "p")
+        ap.decide("r1", True)
+        assert ap.status("r1") == "approved"
+    with patch("toolwarden.state.time.time", return_value=10120):
+        assert ap.status("r1") == "expired"
 
 
 def test_log_redaction(tmp_path):

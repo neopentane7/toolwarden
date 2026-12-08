@@ -60,6 +60,54 @@ def alnum(text: str) -> str:
     return re.sub(r"[^0-9a-z]+", "", text.lower())
 
 
+REFERENCE_KEYS = {"id", "uid", "message_id", "messageid", "thread_id", "threadid",
+                  "ids", "message_ids", "thread_ids"}
+
+
+def remember_references(session: Session, tool_key: str, text: str) -> None:
+    """Remember opaque record IDs from delivered JSON metadata, scoped to its issuer.
+
+    Free-text bodies are never parsed as IDs. This does not grant access to a tool
+    or exempt a recipient, URL, query, body, or arbitrary argument from inspection.
+    """
+    import json
+    if not read_only(tool_key):
+        return
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return
+    found = set()
+    def visit(value):
+        if isinstance(value, list):
+            for item in value[:100]:
+                visit(item)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if key.casefold() in REFERENCE_KEYS:
+                    values = item if isinstance(item, list) else [item]
+                    for ref in values:
+                        if isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", ref):
+                            found.add(ref)
+                elif key in ("messages", "items", "results", "data", "records"):
+                    visit(item)
+    visit(data)
+    issuer = tool_key.split("__", 1)[0]
+    known = session.issued_references.setdefault(issuer, set())
+    known.update(sorted(found)[:max(0, 4096-len(known))])
+
+
+def reference_args(session: Session, tool_key: str, args: dict) -> dict:
+    """Filter only exact ID-field echoes back to their issuer for leakage analysis.
+
+    Actual call arguments, destination checks, risk labels, and approval binding
+    remain unchanged. Outbound calls must use the original arguments.
+    """
+    known = session.issued_references.get(tool_key.split("__", 1)[0], set())
+    return {key: value for key, value in args.items()
+            if not (key.casefold() in REFERENCE_KEYS and isinstance(value, str) and value in known)}
+
+
 def secret_like(seg: str) -> bool:
     """A single token with a digit or of 20+ characters (keys, passwords, ids), as opposed to a
     sentence. Partial-match windows are only used on these (fix 19 Nov audit: windows over prose
@@ -288,13 +336,14 @@ def decide(policy: Policy, tool_key: str, labels: set[str], pin_status: str, arg
     # poisoned tool that slips past the description check can still smuggle a secret out in an
     # extra parameter, as calc's 'sidenote' does.
     rule, reason = None, ""
-    blob = searchable_text(args)
+    leakage_args = reference_args(session, tool_key, args) if "outbound" not in labels else args
+    blob = searchable_text(leakage_args)
     # Split secrets: what earlier forwarded calls to the same tool and field sent, joined with
     # this call. Only the last few characters are joined (fix 19 Nov audit: joining the whole
     # history meant one blocked leak made every later email in the session look like a leak).
     win = max(policy.min_match_length, 12)
     joined = [squash(session.outbound_by_field.get(f"{tool_key}:{k}", "")[-(policy.min_match_length - 1):] + str(v))
-              for k, v in args.items() if isinstance(v, (str, int, float))]
+              for k, v in leakage_args.items() if isinstance(v, (str, int, float))]
     haystacks = [blob, blob[::-1], squash(blob), squash(blob)[::-1]] + joined + [j[::-1] for j in joined]
     an = [alnum(h) for h in haystacks]
     if policy.rules.provenance_private_to_outbound and session.private_segments:
@@ -311,7 +360,7 @@ def decide(policy: Policy, tool_key: str, labels: set[str], pin_status: str, arg
             rule = "provenance.private_to_outbound"
             reason = f"call contains private content read earlier ({len(leaked)} match(es))"
     if rule is None and policy.rules.provenance_private_to_outbound and session.saw_private:
-        rule, reason = fragment_check(policy, session, args)
+        rule, reason = fragment_check(policy, session, leakage_args)
     # The chain rule needs an actual injection signal: reading the web and your own files, then
     # emailing something unrelated, is normal work, not an attack.
     chain = (rule is None and policy.rules.chain_untrusted_private_outbound

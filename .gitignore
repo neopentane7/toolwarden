@@ -18,3 +18,21 @@ demo_live/
 .pytest_tmp*/
 .run_tmp/
 .git-mcp-env/
+/demo/multi_server_sandbox/
+
+/.workspace_state/
+
+/.gmail_demo/
+
+# Local credentials, sessions and generated artifacts
+/.demo_runs/
+/.run_tmp/
+/.venv/
+/venv/
+.env
+.env.*
+!.env.example
+credentials.json
+gcp-oauth.keys.json
+*.pem
+*.key
